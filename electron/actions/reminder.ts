@@ -1,3 +1,17 @@
+import {
+  addDays,
+  dateFromMillis,
+  dayOfMonth,
+  dayOfWeek,
+  formatDateTime,
+  formatTime,
+  hourOfDay,
+  minuteOfHour,
+  nowDate,
+  nowMillis,
+  setTimeOfDay,
+  toMillis,
+} from '../../lib/date'
 import schedule from 'node-schedule'
 import { BrowserWindow, Notification } from 'electron'
 import { getUserName as getConfiguredUserName } from '../core/configManager'
@@ -5,6 +19,7 @@ import { getUserName as getConfiguredUserName } from '../core/configManager'
 // ── Active reminders (memory mein) ─────────────────────────────────────────
 interface Reminder {
   id: string
+  accountId: string
   text: string
   fireAt: Date
   job: schedule.Job
@@ -13,6 +28,18 @@ interface Reminder {
 }
 
 const activeReminders = new Map<string, Reminder>()
+let mostRecentReminder: Reminder | null = null
+let activeAccountId: string | null = null
+
+export function setReminderAccount(accountId: string | null): void {
+  if (activeAccountId === accountId) return
+  activeAccountId = accountId
+  for (const reminder of activeReminders.values()) {
+    reminder.job.cancel()
+  }
+  activeReminders.clear()
+  mostRecentReminder = null
+}
 
 // ══════════════════════════════════════════════════════════════════════════
 // ✅ NATURAL REMINDER MESSAGES — Random natural options
@@ -40,6 +67,16 @@ function getNaturalReminderMessage(reminderText: string): string {
 
 // ── Helper: Windows Notification + UI message + TTS ────────────────────────
 function fireReminder(reminder: Reminder): void {
+  if (reminder.accountId !== activeAccountId) return
+  mostRecentReminder = reminder
+  if (!reminder.repeat) {
+    if (!activeReminders.has(reminder.id)) {
+      console.warn(`[Reminder] Ignoring duplicate firing: ${reminder.id}`)
+      return
+    }
+    activeReminders.delete(reminder.id)
+  }
+
   console.log(`[Reminder] 🔔 FIRING: ${reminder.text}`)
 
   // 1. Windows notification
@@ -75,10 +112,6 @@ function fireReminder(reminder: Reminder): void {
     console.error('[Reminder] UI message failed:', e)
   }
 
-  // 3. Recurring hai? To active rakhein, warna remove karein
-  if (!reminder.repeat) {
-    activeReminders.delete(reminder.id)
-  }
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -102,6 +135,10 @@ export const SET_REMINDER_TOOL = {
       minutes_from_now: {
         type: 'NUMBER',
         description: 'Minutes from now to fire the reminder',
+      },
+      seconds_from_now: {
+        type: 'NUMBER',
+        description: 'Seconds from now to fire a short reminder, e.g. 30 for "30 seconds from now". Use instead of at_time for durations under a minute.',
       },
       hours_from_now: {
         type: 'NUMBER',
@@ -178,11 +215,10 @@ function parseAtTime(atTime: string): Date | null {
     const minutes = parseInt(match[2], 10)
     if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null
 
-    const now = new Date()
-    const target = new Date()
-    target.setHours(hours, minutes, 0, 0)
-    if (target.getTime() <= now.getTime()) {
-      target.setDate(target.getDate() + 1)
+    const now = nowDate()
+    let target = setTimeOfDay(nowDate(), hours, minutes)
+    if (toMillis(target) <= toMillis(now)) {
+      target = addDays(target, 1)
     }
     return target
   } catch {
@@ -197,11 +233,11 @@ function parseRecurringRule(repeat: string): schedule.RecurrenceRule | null {
     const rule = new schedule.RecurrenceRule()
     if (r === 'daily') return rule
     if (r === 'weekly') {
-      rule.dayOfWeek = new Date().getDay()
+      rule.dayOfWeek = dayOfWeek(nowDate())
       return rule
     }
     if (r === 'monthly') {
-      rule.date = new Date().getDate()
+      rule.date = dayOfMonth(nowDate())
       return rule
     }
     if (r === 'weekdays') {
@@ -218,30 +254,41 @@ function parseRecurringRule(repeat: string): schedule.RecurrenceRule | null {
 // HANDLER: set_reminder
 // ══════════════════════════════════════════════════════════════════════════
 export async function setReminder(args: Record<string, any>): Promise<string> {
+  const accountId = activeAccountId
+  if (!accountId) return 'Log in before setting a reminder.'
   const text = String(args?.text || '').trim()
   if (!text) return 'Kuch batana tha yaad dilane ke liye?'
 
-  const minutesFromNow = args?.minutes_from_now ? Number(args.minutes_from_now) : 0
-  const hoursFromNow = args?.hours_from_now ? Number(args.hours_from_now) : 0
+  const minutesFromNow = args?.minutes_from_now !== undefined ? Number(args.minutes_from_now) : 0
+  const hoursFromNow = args?.hours_from_now !== undefined ? Number(args.hours_from_now) : 0
+  const secondsInText = text.match(/\b(\d+(?:\.\d+)?)\s*(?:seconds?|secs?|sec)\b/i)
+  const secondsFromNow = args?.seconds_from_now !== undefined
+    ? Number(args.seconds_from_now)
+    : Number(secondsInText?.[1] || 0)
   const atTime = String(args?.at_time || '').trim()
   const repeat = String(args?.repeat || '').toLowerCase().trim()
+  if (!Number.isFinite(secondsFromNow) || secondsFromNow < 0
+    || !Number.isFinite(minutesFromNow) || minutesFromNow < 0
+    || !Number.isFinite(hoursFromNow) || hoursFromNow < 0) {
+    return 'Reminder ka waqt valid positive minutes ya hours mein dein.'
+  }
 
   // ── Fire time calculate karein ─────────────────────────────────────────
   let fireAt: Date
 
-  if (atTime) {
+  if (secondsFromNow > 0 || minutesFromNow > 0 || hoursFromNow > 0) {
+    const ms = (secondsFromNow + minutesFromNow * 60 + hoursFromNow * 3600) * 1000
+    fireAt = dateFromMillis(nowMillis() + ms)
+  } else if (atTime) {
     const parsed = parseAtTime(atTime)
     if (!parsed) return `Time format samajh nahi aaya: "${atTime}". HH:MM (24-hour) mein batao.`
     fireAt = parsed
-  } else if (minutesFromNow > 0 || hoursFromNow > 0) {
-    const ms = (minutesFromNow * 60 + hoursFromNow * 3600) * 1000
-    fireAt = new Date(Date.now() + ms)
   } else {
     return 'Time batao — kitne minute baad ya kis waqt yaad dilana hai?'
   }
 
   // ── Create reminder ────────────────────────────────────────────────────
-  const id = `rem_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  const id = `rem_${nowMillis()}_${Math.random().toString(36).slice(2, 8)}`
 
   let job: schedule.Job
 
@@ -249,19 +296,25 @@ export async function setReminder(args: Record<string, any>): Promise<string> {
     const rule = parseRecurringRule(repeat)
     if (!rule) return `"${repeat}" samajh nahi aaya. daily, weekly, monthly, ya weekdays use karo.`
 
-    rule.hour = fireAt.getHours()
-    rule.minute = fireAt.getMinutes()
+    rule.hour = hourOfDay(fireAt)
+    rule.minute = minuteOfHour(fireAt)
 
     job = schedule.scheduleJob(rule, () => {
+      const nextFireAt = job.nextInvocation() || undefined
+      const activeReminder = activeReminders.get(id)
+      if (activeReminder && nextFireAt) {
+        activeReminder.fireAt = nextFireAt
+      }
       fireReminder({
-        id, text, fireAt, job,
+        accountId,
+        id, text, fireAt: activeReminder?.fireAt || fireAt, job,
         repeat,
         originalText: text,
       })
     })
   } else {
     job = schedule.scheduleJob(fireAt, () => {
-      fireReminder({ id, text, fireAt, job })
+      fireReminder({ accountId, id, text, fireAt, job })
     })
   }
 
@@ -270,25 +323,25 @@ export async function setReminder(args: Record<string, any>): Promise<string> {
   }
 
   activeReminders.set(id, {
-    id, text, fireAt, job,
+    accountId, id, text, fireAt, job,
     repeat: repeat || undefined,
     originalText: text,
   })
+  mostRecentReminder = activeReminders.get(id) || null
 
   // ── Natural Reply ──────────────────────────────────────────────────────
-  const now = new Date()
-  const diffMs = fireAt.getTime() - now.getTime()
+  const now = nowDate()
+  const diffMs = toMillis(fireAt) - toMillis(now)
+  const diffSeconds = Math.max(0, Math.round(diffMs / 1000))
   const diffMin = Math.round(diffMs / 60000)
 
-  const timeStr = fireAt.toLocaleTimeString('en-US', {
-    hour: 'numeric', minute: '2-digit', hour12: true,
-  })
+  const timeStr = formatTime(fireAt, 'h:mm a')
 
   let when = ''
   if (repeat) {
     when = ` (${repeat})`
-  } else if (diffMin < 1) {
-    when = ' (ek minute se bhi kam mein)'
+  } else if (diffSeconds < 60) {
+    when = ` (${diffSeconds} second${diffSeconds === 1 ? '' : 's'} baad)`
   } else if (diffMin < 60) {
     when = ` (${diffMin} minute baad)`
   } else {
@@ -308,24 +361,29 @@ export async function setReminder(args: Record<string, any>): Promise<string> {
 // ══════════════════════════════════════════════════════════════════════════
 export async function snoozeReminder(args: Record<string, any>): Promise<string> {
   const minutes = args?.minutes ? Number(args.minutes) : 5
+  if (!Number.isFinite(minutes) || minutes <= 0) {
+    return 'Snooze ka waqt 0 se zyada minute hona chahiye.'
+  }
   const snoozeMs = minutes * 60 * 1000
 
-  if (activeReminders.size === 0) {
+  const reminders = Array.from(activeReminders.values())
+  const last = mostRecentReminder && (
+    mostRecentReminder.accountId === activeAccountId
+    && (!mostRecentReminder.repeat || activeReminders.has(mostRecentReminder.id))
+  )
+    ? mostRecentReminder
+    : reminders.sort((a, b) => toMillis(b.fireAt) - toMillis(a.fireAt))[0]
+
+  if (!last) {
     return 'Koi reminder nahi hai snooze karne ke liye.'
   }
 
-  const reminders = Array.from(activeReminders.values())
-  const last = reminders[reminders.length - 1]
-
-  try {
-    last.job.cancel()
-  } catch {}
-
-  const newFireAt = new Date(Date.now() + snoozeMs)
-  const newId = `rem_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  const newFireAt = dateFromMillis(nowMillis() + snoozeMs)
+  const newId = `rem_${nowMillis()}_${Math.random().toString(36).slice(2, 8)}`
 
   const newJob = schedule.scheduleJob(newFireAt, () => {
     fireReminder({
+      accountId: last.accountId,
       id: newId,
       text: last.text,
       fireAt: newFireAt,
@@ -338,18 +396,21 @@ export async function snoozeReminder(args: Record<string, any>): Promise<string>
     return `Snooze nahi ho saka.`
   }
 
-  activeReminders.delete(last.id)
+  if (!last.repeat && activeReminders.has(last.id)) {
+    last.job.cancel()
+    activeReminders.delete(last.id)
+  }
   activeReminders.set(newId, {
+    accountId: last.accountId,
     id: newId,
     text: last.text,
     fireAt: newFireAt,
     job: newJob,
     originalText: last.originalText,
   })
+  mostRecentReminder = activeReminders.get(newId) || null
 
-  const timeStr = newFireAt.toLocaleTimeString('en-US', {
-    hour: 'numeric', minute: '2-digit', hour12: true,
-  })
+  const timeStr = formatTime(newFireAt, 'h:mm a')
 
   console.log(`[snoozeReminder] ✅ Snoozed: "${last.text}" for ${minutes} min`)
   return `Theek hai, "${last.text}" ko ${minutes} minute ke liye snooze kar diya. ${timeStr} pe dobara yaad dila dunga.`
@@ -364,14 +425,11 @@ export async function listReminders(): Promise<string> {
   }
 
   const reminders = Array.from(activeReminders.values())
-    .sort((a, b) => a.fireAt.getTime() - b.fireAt.getTime())
+    .sort((a, b) => toMillis(a.fireAt) - toMillis(b.fireAt))
 
   let out = `Ye hain aapke reminders (${reminders.length}):\n\n`
   reminders.forEach((r, i) => {
-    const timeStr = r.fireAt.toLocaleString('en-US', {
-      weekday: 'short', month: 'short', day: 'numeric',
-      hour: 'numeric', minute: '2-digit', hour12: true,
-    })
+    const timeStr = formatDateTime(r.fireAt, 'EEE, MMM d, h:mm a')
     out += `${i + 1}. "${r.text}"\n`
     out += `   ⏰ ${timeStr}`
     if (r.repeat) out += ` (${r.repeat} repeat)`
@@ -398,6 +456,7 @@ export async function cancelReminder(args: Record<string, any>): Promise<string>
   } catch {}
 
   activeReminders.delete(id)
+  if (mostRecentReminder?.id === id) mostRecentReminder = null
 
   console.log(`[cancelReminder] ✅ Cancelled: "${reminder.text}"`)
   return `Theek hai, "${reminder.text}" ka reminder hata diya.`

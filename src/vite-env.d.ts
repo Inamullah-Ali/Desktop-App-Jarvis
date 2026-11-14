@@ -17,9 +17,13 @@ interface JarvisAPI {
   // TTS in text chat
   getTtsInTextChat(): Promise<boolean>
   saveTtsInTextChat(enabled: boolean): Promise<boolean>
+  getDownloadHistory(): Promise<any[]>
+  saveDownloadHistory(history: any[]): Promise<boolean>
 
   // Screen sharing
-  getScreenSource(): Promise<string | null>
+  getScreenSource(autoSelectPrimary?: boolean): Promise<string | null>
+  getScreenCaptureFrame(): Promise<string>
+  stopScreenCapture(): Promise<void>
   onWebRtcOffer(callback: (offer: RTCSessionDescriptionInit) => void): () => void
   onWebRtcIce(callback: (candidate: RTCIceCandidateInit) => void): () => void
   sendWebRtcAnswer(answer: RTCSessionDescriptionInit): Promise<boolean>
@@ -45,6 +49,7 @@ interface JarvisAPI {
 
   // Authentication status
   userLoggedIn(userId: string): Promise<boolean>
+  googleLoginWithSystemBrowser(clientId: string): Promise<{ accessToken: string }>
   testPushNotification(): Promise<string>
 
   // Memory
@@ -57,13 +62,37 @@ interface JarvisAPI {
   memorySaveSession(summary: string, language?: string): Promise<void>
   memoryPopSession(): Promise<any>
   memoryFormatPrompt(): Promise<string>
+  memoryExportBackup(): Promise<string>
+  memoryImportBackup(json: string): Promise<{ imported: boolean; chatMessages: number; cloudSynced: boolean }>
 
   // Chat
   onChatAcknowledgment(callback: (acknowledgment: { id: string; text: string; requiresPlayback: boolean }) => void): () => void
+  onDesktopTaskProgress(callback: (progress: {
+    taskId: string
+    status: 'started' | 'running' | 'step' | 'restored'
+    toolName?: string
+    message: string
+  }) => void): () => void
   chatAcknowledgmentPlayed(id: string): void
   chatSend(message: string): Promise<any>
+  chatSendVision(message: string, source: 'screen' | 'camera', imageBase64: string): Promise<any>
   chatHistory(): Promise<any[]>
+  onChatHistoryRestored(callback: (history: any[]) => void): () => void
   chatClear(): Promise<boolean>
+  chatSendVoice(): Promise<{ ok: boolean; error?: string }>
+  chatStopVoice(): Promise<{ ok: boolean }>
+  setVisionPermission(source: 'screen' | 'camera', enabled: boolean): Promise<void>
+  resolveVisionRequest(requestId: string, source: 'screen' | 'camera', frames?: string[], error?: string): Promise<boolean>
+  sendVoiceAudio(audio: ArrayBuffer): void
+  sendVisionFrame(source: 'screen' | 'camera', imageBase64: string): Promise<void>
+  onVoiceChatEvent(callback: (event:
+    | { type: 'status'; status: 'connecting' | 'listening' | 'speaking' | 'fallback' | 'idle' }
+    | { type: 'transcription'; role: 'user' | 'assistant'; text: string }
+    | { type: 'audio'; data: string; sampleRate: number }
+    | { type: 'vision-request'; requestId: string; source: 'screen' | 'camera' }
+    | { type: 'interrupt' }
+    | { type: 'error'; message: string }
+  ) => void): () => void
   onDownloadProgress?(callback: (progress: {
     id: string
     state: 'downloading' | 'complete' | 'cancelled' | 'error'
@@ -85,6 +114,7 @@ interface JarvisAPI {
 
   // Reminders
   onReminderFired(callback: (data: { id: string; text: string }) => void): () => void
+  onReminderSpeak(callback: (data: { text: string }) => void): () => void
 
   // Wake word
   notifyWakeWord(keyword: string): Promise<boolean>

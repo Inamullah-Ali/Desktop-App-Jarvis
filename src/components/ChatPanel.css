@@ -77,6 +77,88 @@
   border-color: #287c65;
 }
 
+.chat-vision-permissions,
+.chat-vision-controls {
+  display: grid;
+  flex: 0 0 auto;
+  gap: 8px;
+  padding: 10px 0;
+  border-bottom: 1px solid #26364b;
+}
+
+.chat-vision-live-indicator {
+  color: #ffcf70;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.chat-snapshot-controls {
+  display: grid;
+  flex: 0 0 auto;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid #26364b;
+}
+
+.chat-vision-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.chat-vision-button.is-active {
+  background: #164f42;
+  border-color: #287c65;
+}
+
+.chat-vision-privacy,
+.chat-vision-preview,
+.chat-vision-error {
+  color: #91a0b4;
+  font-size: 12px;
+}
+
+.chat-vision-preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.chat-vision-preview video,
+.chat-vision-preview img {
+  display: block;
+  width: min(240px, 42vw);
+  max-height: 135px;
+  background: #0c121b;
+  border: 1px solid #35445a;
+  border-radius: 7px;
+  object-fit: contain;
+}
+
+.chat-snapshot-preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #91a0b4;
+  font-size: 12px;
+}
+
+.chat-snapshot-preview img {
+  display: block;
+  width: min(240px, 42vw);
+  max-height: 135px;
+  background: #0c121b;
+  border: 1px solid #35445a;
+  border-radius: 7px;
+  object-fit: contain;
+}
+
+.chat-vision-error {
+  margin: 0;
+  color: #ff8b8b;
+}
+
 .chat-clear-button {
   color: #ffc3c3;
   background: #492c35;
@@ -167,6 +249,29 @@
   align-self: flex-start;
   background: #1d2938;
   border-bottom-left-radius: 5px;
+}
+
+.chat-task-progress {
+  align-self: flex-start;
+  max-width: min(90%, 680px);
+  padding: 11px 15px;
+  color: #d6e5f7;
+  background: #172a3d;
+  border: 1px solid #2e4a68;
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.chat-task-progress ol {
+  display: grid;
+  gap: 5px;
+  margin: 8px 0 0;
+  padding-left: 20px;
+}
+
+.chat-task-progress li {
+  overflow-wrap: anywhere;
 }
 
 .chat-message-content > span {

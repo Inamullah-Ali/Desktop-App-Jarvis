@@ -37,7 +37,9 @@ contextBridge.exposeInMainWorld('jarvis', {
   getTtsInTextChat: () => ipcRenderer.invoke('config:get-tts-text-chat'),
   saveTtsInTextChat: (enabled) => ipcRenderer.invoke('config:save-tts-text-chat', enabled),
 
-    getScreenSource: () => ipcRenderer.invoke('get-screen-source'),
+  getScreenSource: (autoSelectPrimary = false) => ipcRenderer.invoke('get-screen-source', autoSelectPrimary),
+  getScreenCaptureFrame: () => ipcRenderer.invoke('get-screen-frame'),
+  stopScreenCapture: () => ipcRenderer.invoke('stop-screen-capture'),
 
   // ✅ Command prefix
   getCommandPrefix: () => ipcRenderer.invoke('config:get-command-prefix'),
@@ -66,6 +68,18 @@ contextBridge.exposeInMainWorld('jarvis', {
     const handler = (_event, data) => callback(data)
     ipcRenderer.on('chat:chunk', handler)
     return () => ipcRenderer.off('chat:chunk', handler)
+  },
+  chatSendVoice: () => ipcRenderer.invoke('chat:send-voice'),
+  chatStopVoice: () => ipcRenderer.invoke('chat:stop-voice'),
+  setVisionPermission: (source, enabled) => ipcRenderer.invoke('chat:set-vision-permission', source, enabled),
+  resolveVisionRequest: (requestId, source, frames, error) =>
+    ipcRenderer.invoke('chat:vision-response', requestId, source, frames, error),
+  sendVoiceAudio: (audio) => ipcRenderer.send('chat:voice-audio', audio),
+  sendVisionFrame: (source, data) => ipcRenderer.invoke('chat:vision-frame', source, data),
+  onVoiceChatEvent: (callback) => {
+    const handler = (_event, data) => callback(data)
+    ipcRenderer.on('chat:voice-event', handler)
+    return () => ipcRenderer.off('chat:voice-event', handler)
   },
 
   onDownloadProgress: (callback) => {
@@ -96,6 +110,8 @@ contextBridge.exposeInMainWorld('jarvis', {
   },
 
   userLoggedIn: (userId) => ipcRenderer.invoke('user:logged-in', userId),
+  googleLoginWithSystemBrowser: (clientId) =>
+    ipcRenderer.invoke('auth:google-system-browser', clientId),
 
   // ── Memory ─────────────────────────────────────────────────────────────
   memoryLoad: () => ipcRenderer.invoke('memory:load'),
@@ -107,6 +123,8 @@ contextBridge.exposeInMainWorld('jarvis', {
   memorySaveSession: (summary, language) => ipcRenderer.invoke('memory:save-session', summary, language),
   memoryPopSession: () => ipcRenderer.invoke('memory:pop-session'),
   memoryFormatPrompt: () => ipcRenderer.invoke('memory:format-prompt'),
+  memoryExportBackup: () => ipcRenderer.invoke('memory:export-backup'),
+  memoryImportBackup: (json) => ipcRenderer.invoke('memory:import-backup', json),
 
   // ── Chat ───────────────────────────────────────────────────────────────
   onChatAcknowledgment: (callback) => {
@@ -114,10 +132,22 @@ contextBridge.exposeInMainWorld('jarvis', {
     ipcRenderer.on('chat:acknowledgment', handler)
     return () => ipcRenderer.off('chat:acknowledgment', handler)
   },
+  onDesktopTaskProgress: (callback) => {
+    const handler = (_event, progress) => callback(progress)
+    ipcRenderer.on('desktop-task:progress', handler)
+    return () => ipcRenderer.off('desktop-task:progress', handler)
+  },
   chatAcknowledgmentPlayed: (id) => ipcRenderer.send('chat:acknowledgment-played', id),
 
   chatSend: (message) => ipcRenderer.invoke('chat:send', message),
+  chatSendVision: (message, source, data) =>
+    ipcRenderer.invoke('chat:send-vision', message, source, data),
   chatHistory: () => ipcRenderer.invoke('chat:history'),
+  onChatHistoryRestored: (callback) => {
+    const handler = (_event, history) => callback(history)
+    ipcRenderer.on('chat:history-restored', handler)
+    return () => ipcRenderer.off('chat:history-restored', handler)
+  },
   chatClear: () => ipcRenderer.invoke('chat:clear'),
 
   // ── Audio ──────────────────────────────────────────────────────────────

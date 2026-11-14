@@ -1,4 +1,5 @@
 // src/App.tsx
+import { nowMillis } from '../lib/date'
 import { useEffect, useRef, useState } from 'react'
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom'
 import LoginPage from './pages/login/loginpage'
@@ -10,9 +11,8 @@ import { UseHydrated } from './store/usehydratestore'
 import { useAuthStore } from './store/useauthstore'
 import { addDoc, collection, doc, getDoc, onSnapshot, query, updateDoc, where } from 'firebase/firestore'
 import { db } from '../electron/core/firebase'
-import './App.css'
 
-const APP_START_TIME = Date.now()
+const APP_START_TIME = nowMillis()
 
 function App() {
   const hydrated = UseHydrated()
@@ -120,8 +120,7 @@ function App() {
 
       let capturedStream: MediaStream
       try {
-        // @ts-ignore
-        const sourceId = await window.jarvis.getScreenSource()
+        const sourceId = await window.jarvis.getScreenSource(true)
         console.log('[WebRTC] Screen Source ID:', sourceId)
         if (!isCurrentOffer()) return
 
@@ -172,15 +171,49 @@ function App() {
       setScreenShareStatus({ state: 'connecting', message: 'Screen captured; connecting to mobile' })
 
       try {
-        const turnUrls = String(import.meta.env.VITE_TURN_URLS ?? '').split(',').map((url) => url.trim()).filter(Boolean)
         const iceServers: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }]
-        if (turnUrls.length > 0) {
-          const username = import.meta.env.VITE_TURN_USERNAME
-          const credential = import.meta.env.VITE_TURN_CREDENTIAL
-          if (!username || !credential) {
-            throw new Error('TURN server URLs are set, but TURN username or credential is missing.')
+        const meteredAppName = String(import.meta.env.VITE_METERED_APP_NAME ?? '').trim()
+        const meteredApiKey = String(import.meta.env.VITE_METERED_TURN_API_KEY ?? '').trim()
+
+        if (meteredAppName || meteredApiKey) {
+          if (!meteredAppName || !meteredApiKey) {
+            throw new Error('Metered TURN requires both VITE_METERED_APP_NAME and VITE_METERED_TURN_API_KEY.')
           }
-          iceServers.push({ urls: turnUrls, username, credential })
+
+          const response = await fetch(
+            `https://${meteredAppName}.metered.live/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredApiKey)}`,
+          )
+          if (!response.ok) {
+            throw new Error(`Metered TURN credentials could not be fetched (HTTP ${response.status}).`)
+          }
+
+          const result: unknown = await response.json()
+          if (!Array.isArray(result)) {
+            throw new Error('Metered TURN returned an invalid ICE server list.')
+          }
+          const meteredIceServers = result.filter((server: unknown): server is RTCIceServer => {
+            if (typeof server !== 'object' || server === null || !('urls' in server)) return false
+            const urls = server.urls
+            return typeof urls === 'string'
+              || (Array.isArray(urls) && urls.every((url: unknown) => typeof url === 'string'))
+          })
+          if (!meteredIceServers.some((server) =>
+            (Array.isArray(server.urls) ? server.urls : [server.urls])
+              .some((url) => url.startsWith('turn:') || url.startsWith('turns:')),
+          )) {
+            throw new Error('Metered TURN returned no relay servers.')
+          }
+          iceServers.push(...meteredIceServers)
+        } else {
+          const turnUrls = String(import.meta.env.VITE_TURN_URLS ?? '').split(',').map((url) => url.trim()).filter(Boolean)
+          if (turnUrls.length > 0) {
+            const username = import.meta.env.VITE_TURN_USERNAME
+            const credential = import.meta.env.VITE_TURN_CREDENTIAL
+            if (!username || !credential) {
+              throw new Error('TURN server URLs are set, but TURN username or credential is missing.')
+            }
+            iceServers.push({ urls: turnUrls, username, credential })
+          }
         }
 
         const connection = new RTCPeerConnection({
@@ -367,7 +400,7 @@ function App() {
         if (
           !Number.isFinite(createdAt)
           || createdAt <= APP_START_TIME
-          || Date.now() - createdAt > 2 * 60 * 1000
+          || nowMillis() - createdAt > 2 * 60 * 1000
         ) {
           void updateDoc(change.doc.ref, {
             status: 'failed',

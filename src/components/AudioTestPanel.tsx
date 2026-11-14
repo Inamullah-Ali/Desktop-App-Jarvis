@@ -1,60 +1,11 @@
+import { nowMillis } from '../../lib/date'
 import { useState, useRef, useEffect } from 'react'
 import { VadRecorder } from 'vad-recorder'
+import { cosineSimilarity, getVoiceEmbedding, loadVoiceModel } from '../utils/voiceVerification'
 
 // ══════════════════════════════════════════════════════════════════════════
 // ✅ VOICE VERIFICATION — WavLM Speaker Embedding (Offline & Local)
 // ══════════════════════════════════════════════════════════════════════════
-
-let processor: any = null
-let model: any = null
-let modelLoading: Promise<void> | null = null
-
-async function loadVoiceModel(): Promise<void> {
-  if (processor && model) return
-  if (modelLoading) return modelLoading
-
-  modelLoading = (async () => {
-    console.log('[Voice] Loading WavLM model (Offline)...')
-    const { AutoProcessor, AutoModel, env } = await import('@huggingface/transformers')
-    env.backends.onnx.wasm.numThreads = 1
-    env.backends.onnx.wasm.proxy = false
-    env.allowLocalModels = false
-
-    processor = await AutoProcessor.from_pretrained('Xenova/wavlm-base-plus-sv')
-    model = await AutoModel.from_pretrained('Xenova/wavlm-base-plus-sv')
-    console.log('[Voice] ✅ WavLM model loaded')
-  })()
-
-  return modelLoading
-}
-
-async function getVoiceEmbedding(audioBlob: Blob): Promise<number[]> {
-  await loadVoiceModel()
-  const arrayBuffer = await audioBlob.arrayBuffer()
-  const audioCtx = new AudioContext({ sampleRate: 16000 })
-  const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer)
-  const audioData = audioBuffer.getChannelData(0)
-  await audioCtx.close()
-
-  const inputs = await processor(audioData)
-  const output = await model(inputs)
-  const embeddings = output.embeddings || output.last_hidden_state
-  const data = embeddings.data ? Array.from(embeddings.data) : Array.from(embeddings)
-  console.log(`[Voice] Embedding extracted: ${data.length} dims`)
-  return data as number[]
-}
-
-function cosineSimilarity(a: number[], b: number[]): number {
-  if (a.length !== b.length) return 0
-  let dot = 0, normA = 0, normB = 0
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i]
-    normA += a[i] * a[i]
-    normB += b[i] * b[i]
-  }
-  if (normA === 0 || normB === 0) return 0
-  return dot / (Math.sqrt(normA) * Math.sqrt(normB))
-}
 
 // ══════════════════════════════════════════════════════════════════════════
 // ✅ SIRI-STYLE ENROLLMENT PHRASES
@@ -86,7 +37,8 @@ export default function AudioTestPanel() {
   const [continuousMode, setContinuousMode] = useState(false)
   const [echoSafeMode, setEchoSafeMode] = useState(true)
   const [enrollMode, setEnrollMode] = useState(false)
-  const [modelReady, setModelReady] = useState(false)
+  const [voiceModelReady, setVoiceModelReady] = useState(false)
+  const [vadReady, setVadReady] = useState(false)
   const [modelLoadingMsg, setModelLoadingMsg] = useState('')
   const [vadStatus, setVadStatus] = useState('idle')
 
@@ -96,6 +48,7 @@ export default function AudioTestPanel() {
   const [enrollSamples, setEnrollSamples] = useState<number[][]>([])
   const [enrollPhraseStatus, setEnrollPhraseStatus] = useState<'idle' | 'recording' | 'done'>('idle')
   const [enrollComplete, setEnrollComplete] = useState(false)
+  const modelReady = voiceModelReady && vadReady
 
   // UI Text State
   const [userText, setUserText] = useState('')
@@ -108,8 +61,8 @@ export default function AudioTestPanel() {
 
   // ✅ Streaming State
   const [streamingReply, setStreamingReply] = useState('')
+  const streamingReplyRef = useRef('')
   const streamBufferRef = useRef<string>('')
-  const streamSpeakTimerRef = useRef<NodeJS.Timeout | null>(null)
 
   // Refs
   const voicesRef = useRef<SpeechSynthesisVoice[]>([])
@@ -121,8 +74,16 @@ export default function AudioTestPanel() {
   const echoSafeModeRef = useRef<boolean>(true)
   const enrollModeRef = useRef<boolean>(false)
   const sendingRef = useRef(false)
+  const pendingAudioBlobsRef = useRef<Blob[]>([])
+  const queuedAudioBlobsRef = useRef<WeakSet<Blob>>(new WeakSet())
+  const sendToGeminiRef = useRef<(blob: Blob) => void>(() => {})
+  const speakTextRef = useRef<(text: string, onDone?: () => void) => void>(() => {})
+  const processSpeakQueueRef = useRef<() => void>(() => {})
+  const flushStreamSpeechRef = useRef<(force: boolean) => void>(() => {})
   const vadRecorderRef = useRef<any>(null)
   const audioBlobRef = useRef<Blob | null>(null)
+  const processedAudioBlobsRef = useRef<WeakSet<Blob>>(new WeakSet())
+  const ignoreCurrentSpeechRef = useRef(false)
   const ttsActiveRef = useRef<boolean>(false)
   const bargeInCooldownRef = useRef<number>(0)
   const enrollPhraseIndexRef = useRef<number>(0)
@@ -163,7 +124,9 @@ export default function AudioTestPanel() {
   // ✅ Model pre-load
   useEffect(() => {
     setModelLoadingMsg('Voice model load ho raha hai...')
-    loadVoiceModel().then(() => setModelReady(true)).catch((e) => setModelLoadingMsg(`Failed: ${e.message}`))
+    loadVoiceModel()
+      .then(() => setVoiceModelReady(true))
+      .catch((e) => setModelLoadingMsg(`Voice model failed: ${e.message}`))
   }, [])
 
   // ══════════════════════════════════════════════════════════════════════
@@ -172,9 +135,12 @@ export default function AudioTestPanel() {
   useEffect(() => {
     if (!permissionGranted) return
 
-    (async () => {
+    let disposed = false
+    let recorder: VadRecorder | null = null
+
+    void (async () => {
       try {
-        const recorder = new VadRecorder({
+        const initializedRecorder = new VadRecorder({
           threshold: 0.55,
           minSpeechDuration: 250,
           minSilenceDuration: 900,
@@ -182,15 +148,19 @@ export default function AudioTestPanel() {
           appendSilence: 300,
         })
 
-        recorder.onReady(() => console.log('[VAD] ✅ Ready'))
+        recorder = initializedRecorder
+        initializedRecorder.onReady(() => console.log('[VAD] ✅ Ready'))
 
-        recorder.onSpeechStart(() => {
+        initializedRecorder.onSpeechStart(() => {
           console.log('[VAD] 🎤 Speech detected')
           setVadStatus('speech')
-          if (enrollDialogOpen) setEnrollPhraseStatus('recording')
+          if (enrollModeRef.current) setEnrollPhraseStatus('recording')
+
+          ignoreCurrentSpeechRef.current = echoSafeModeRef.current
+            && (ttsActiveRef.current || isSpeakingRef.current)
 
           if (!echoSafeModeRef.current && (ttsActiveRef.current || isSpeakingRef.current)) {
-            const now = Date.now()
+            const now = nowMillis()
             if (now - bargeInCooldownRef.current > 500) {
               console.log('[BargeIn] 🛑 Interrupt! TTS Cancel.')
               window.speechSynthesis.cancel()
@@ -203,40 +173,64 @@ export default function AudioTestPanel() {
           }
         })
 
-        recorder.onSpeechEnd(() => {
+        initializedRecorder.onSpeechEnd(() => {
           console.log('[VAD] 🔇 Speech ended')
           setVadStatus('processing')
         })
 
-        recorder.onRecord((blob: Blob) => {
+        initializedRecorder.onRecord((blob: Blob) => {
           console.log('[VAD] 📦 Blob:', blob.size, 'bytes')
+          if (
+            (echoSafeModeRef.current && ignoreCurrentSpeechRef.current)
+            || (echoSafeModeRef.current && (ttsActiveRef.current || isSpeakingRef.current))
+          ) {
+            console.log('[VAD] ⏭️ Ignoring speech captured during assistant playback')
+            ignoreCurrentSpeechRef.current = false
+            setVadStatus('listening')
+            return
+          }
+          ignoreCurrentSpeechRef.current = false
           audioBlobRef.current = blob
-          setTimeout(() => sendToGemini(), 150)
+          setTimeout(() => sendToGeminiRef.current(blob), 150)
         })
 
-        recorder.onError((err: any) => console.error('[VAD] Error:', err))
-
-        await recorder.initialize((event: any) => {
-          if (event.status === 'downloading') setModelLoadingMsg(`VAD: ${Math.round(event.progress * 100)}%`)
+        initializedRecorder.onError((err: any) => {
+          console.error('[VAD] Error:', err)
+          setError(`Microphone error: ${err?.message || String(err)}`)
+          setVadStatus('idle')
         })
 
-        vadRecorderRef.current = recorder
-        setModelReady(true)
+        // Progress metadata probes a config.json that the custom Silero model does not provide.
+        await initializedRecorder.initialize()
+
+        if (disposed) {
+          await initializedRecorder.destroy()
+          return
+        }
+        vadRecorderRef.current = initializedRecorder
+        setVadReady(true)
         setModelLoadingMsg('')
       } catch (e: any) {
-        setError(`VAD init failed: ${e?.message}`)
+        if (!disposed) setError(`VAD init failed: ${e?.message}`)
       }
     })()
-  }, [permissionGranted, enrollDialogOpen])
+
+    return () => {
+      disposed = true
+      const recorderToDestroy = recorder
+      if (recorderToDestroy && vadRecorderRef.current === recorderToDestroy) {
+        vadRecorderRef.current = null
+        void recorderToDestroy.destroy().catch((error: unknown) => {
+          console.error('[VAD] Cleanup failed:', error)
+        })
+      }
+    }
+  }, [permissionGranted])
 
   // ── Helper: Command verb check ─────────────────────────────────────────
-  const isValidCommand = (text: string): boolean => {
+  const isValidUtterance = (text: string): boolean => {
     const t = text.trim()
-    if (t.length < 3 || /^[\d:.\s,]+$/.test(t)) return false
-    const words = t.toLowerCase().split(/\s+/).filter((w) => w.length >= 2)
-    if (words.length < 2) return false
-    const verbs = ['kholo','khol','banao','bana','batao','bata','dikhao','dikha','chalao','chala','band','bajao','baja','likho','likh','dhundho','dhundo','karo','kar','do','de','le','ja','wapis','undo','wapas','yaad','dilao','dilana','mausam','khabar','akhbar','samachar','waqt','samay','tareekh','din','gaana','gana','song','video','movie','open','close','create','make','show','play','stop','start','search','find','get','set','change','run','launch','read','write','move','copy','delete','remove','rename','list','time','date','weather','news','help','system','status','volume','brightness']
-    return words.some((w) => verbs.some((v) => w.includes(v)))
+    return t.length >= 2 && /[A-Za-z\u0600-\u06FF]/.test(t)
   }
 
   // ── ACKNOWLEDGMENT LISTENER ────────────────────────────────────────────
@@ -246,7 +240,7 @@ export default function AudioTestPanel() {
       console.log(`[AudioTest] 🔊 Ack: "${text}"`)
       setAckText(text)
       if (!requiresPlayback) return
-      speakText(text, () => window.jarvis.chatAcknowledgmentPlayed(id))
+      speakTextRef.current(text, () => window.jarvis.chatAcknowledgmentPlayed(id))
     })
     return () => unsub()
   }, [])
@@ -258,49 +252,32 @@ export default function AudioTestPanel() {
     if (!window.jarvis.onChatChunk) return
     const unsub = window.jarvis.onChatChunk((data: { chunk: string; done: boolean }) => {
       if (data.chunk) {
-        // UI mein append karein
-        setStreamingReply((prev) => prev + data.chunk)
+        streamingReplyRef.current += data.chunk
+        setStreamingReply(streamingReplyRef.current)
         streamBufferRef.current += data.chunk
 
-        // ✅ TTS buffer — 200ms ke baad bolo
-        if (streamSpeakTimerRef.current) clearTimeout(streamSpeakTimerRef.current)
-        streamSpeakTimerRef.current = setTimeout(() => {
-          const text = streamBufferRef.current.trim()
-          if (text && continuousModeRef.current) {
-            console.log(`[Stream] 🔊 TTS: "${text}"`)
-            speakQueueRef.current.push(text)
-            processSpeakQueue()
-            streamBufferRef.current = ''
-          }
-        }, 200)
+        flushStreamSpeechRef.current(false)
       }
 
       if (data.done) {
-        // Final — buffer mein bacha hua bolo
-        const remaining = streamBufferRef.current.trim()
-        if (remaining && continuousModeRef.current) {
-          speakQueueRef.current.push(remaining)
-          processSpeakQueue()
-          streamBufferRef.current = ''
-        }
-        // Reply ko final set karein
-        setReplyText(streamingReply)
+        flushStreamSpeechRef.current(true)
+        setReplyText(streamingReplyRef.current)
       }
     })
     return () => unsub()
-  }, [streamingReply])
+  }, [])
 
   // ── Reminder TTS ───────────────────────────────────────────────────────
   useEffect(() => {
     if (!window.jarvis.onReminderSpeak) return
-    const unsub = window.jarvis.onReminderSpeak((data: any) => { speakText(data.text) })
+    const unsub = window.jarvis.onReminderSpeak((data: any) => { speakTextRef.current(data.text) })
     return () => unsub()
   }, [])
 
   // ── Speak (Single) ─────────────────────────────────────────────────────
   const speakText = (text: string, onDone?: () => void) => {
     if (!text.trim() || !window.speechSynthesis) { if (onDone) onDone(); return }
-    setSpeaking(true); ttsActiveRef.current = true; bargeInCooldownRef.current = Date.now()
+    setSpeaking(true); ttsActiveRef.current = true; bargeInCooldownRef.current = nowMillis()
     window.speechSynthesis.cancel()
     const lang = detectLanguage(text)
     setDetectedLang(lang)
@@ -314,6 +291,8 @@ export default function AudioTestPanel() {
     utt.onerror = () => { setSpeaking(false); ttsActiveRef.current = false; if (onDone) setTimeout(onDone, 400) }
     window.speechSynthesis.speak(utt)
   }
+
+  speakTextRef.current = speakText
 
   // ══════════════════════════════════════════════════════════════════════
   // ✅ SPEAK QUEUE (Echo-Safe Logic)
@@ -333,7 +312,7 @@ export default function AudioTestPanel() {
 
     isSpeakingRef.current = true
     ttsActiveRef.current = true
-    bargeInCooldownRef.current = Date.now()
+    bargeInCooldownRef.current = nowMillis()
     setSpeaking(true)
     window.speechSynthesis.cancel()
 
@@ -370,6 +349,26 @@ export default function AudioTestPanel() {
     window.speechSynthesis.speak(utt)
   }
 
+  processSpeakQueueRef.current = () => { void processSpeakQueue() }
+  flushStreamSpeechRef.current = (force) => {
+    if (!continuousModeRef.current) {
+      if (force) streamBufferRef.current = ''
+      return
+    }
+
+    const buffer = streamBufferRef.current
+    const sentenceBoundary = /[.!?؟۔](?:["'”’)]*)\s+/.exec(buffer)
+    if (!force && !sentenceBoundary) return
+
+    const length = force ? buffer.length : sentenceBoundary!.index + sentenceBoundary![0].length
+    const text = buffer.slice(0, length).trim()
+    streamBufferRef.current = buffer.slice(length)
+    if (text) {
+      speakQueueRef.current.push(text)
+      processSpeakQueueRef.current()
+    }
+  }
+
   const detectLanguage = (text: string): 'ur' | 'en' => {
     const urduRegex = /[\u0600-\u06FF]/
     if (urduRegex.test(text)) return 'ur'
@@ -393,6 +392,7 @@ export default function AudioTestPanel() {
     if (!enrollDialogOpen) {
       setUserText(''); setReplyText(''); setAckText(''); setToolsUsed([])
       setStreamingReply('')
+      streamingReplyRef.current = ''
       streamBufferRef.current = ''
     }
     try {
@@ -452,7 +452,7 @@ export default function AudioTestPanel() {
 
         const profile = {
           embedding: normalizedEmbedding,
-          createdAt: Date.now(),
+          createdAt: nowMillis(),
           sampleCount: 5,
         }
 
@@ -488,21 +488,37 @@ export default function AudioTestPanel() {
   // ══════════════════════════════════════════════════════════════════════
   // ✅ SEND TO GEMINI (Streaming)
   // ══════════════════════════════════════════════════════════════════════
-  const sendToGemini = async () => {
-    if (!audioBlobRef.current) return
-    sendingRef.current = true; setError('')
+  const sendToGemini = async (recordedBlob?: Blob) => {
+    const audioBlob = recordedBlob || audioBlobRef.current
+    if (!audioBlob || processedAudioBlobsRef.current.has(audioBlob)) return
+    if (echoSafeModeRef.current && (ttsActiveRef.current || isSpeakingRef.current)) {
+      console.log('[AudioTest] ⏭️ Ignoring queued speech during assistant playback')
+      return
+    }
+    if (sendingRef.current) {
+      if (!queuedAudioBlobsRef.current.has(audioBlob)) {
+        queuedAudioBlobsRef.current.add(audioBlob)
+        pendingAudioBlobsRef.current.push(audioBlob)
+      }
+      return
+    }
+    queuedAudioBlobsRef.current.delete(audioBlob)
+    processedAudioBlobsRef.current.add(audioBlob)
+    if (audioBlobRef.current === audioBlob) audioBlobRef.current = null
+    sendingRef.current = true
+    setError('')
 
     try {
       // Enrollment mode
       if (enrollModeRef.current && enrollDialogOpen) {
         console.log('[AudioTest] 🎓 Enrollment mode')
-        await enrollVoice(audioBlobRef.current)
+        await enrollVoice(audioBlob)
         return
       }
 
       // Voice Verification (50% Threshold)
       if (verificationEnabledRef.current && voiceProfileRef.current) {
-        const newEmbedding = await getVoiceEmbedding(audioBlobRef.current)
+        const newEmbedding = await getVoiceEmbedding(audioBlob)
         const similarity = cosineSimilarity(newEmbedding, voiceProfileRef.current.embedding)
         setSimilarityScore(similarity)
         console.log(`[AudioTest] Similarity: ${(similarity * 100).toFixed(1)}%`)
@@ -513,7 +529,7 @@ export default function AudioTestPanel() {
       }
 
       // Audio → Text
-      const base64 = await blobToWavBase64(audioBlobRef.current)
+      const base64 = await blobToWavBase64(audioBlob)
       const res = await window.jarvis.audioToTextStream(base64, 'audio/wav')
       if (!res.ok) { setError(res.error || 'Audio->Text failed'); setVadStatus('listening'); return }
       const userMessage = (res.reply || '').trim()
@@ -521,8 +537,8 @@ export default function AudioTestPanel() {
       if (!userMessage) { setError('No speech detected'); setVadStatus('listening'); return }
 
       // Command verb check
-      if (!isValidCommand(userMessage)) {
-        console.log(`[AudioTest] ⏭️ Invalid command: "${userMessage}"`)
+      if (!isValidUtterance(userMessage)) {
+        console.log(`[AudioTest] ⏭️ Ignoring empty or non-speech transcription: "${userMessage}"`)
         setVadStatus('listening')
         return
       }
@@ -530,6 +546,7 @@ export default function AudioTestPanel() {
       // ✅ Execute with STREAMING
       console.log(`[AudioTest] ✅ Command: "${userMessage}"`)
       setStreamingReply('')
+      streamingReplyRef.current = ''
       streamBufferRef.current = ''
 
       const chatReply = await window.jarvis.chatSendStream(userMessage)
@@ -542,8 +559,15 @@ export default function AudioTestPanel() {
       setVadStatus('listening')
     } finally {
       sendingRef.current = false
+      const nextBlob = pendingAudioBlobsRef.current.shift()
+      if (nextBlob) {
+        queuedAudioBlobsRef.current.delete(nextBlob)
+        sendToGeminiRef.current(nextBlob)
+      }
     }
   }
+
+  sendToGeminiRef.current = (blob) => { void sendToGemini(blob) }
 
   const blobToWavBase64 = async (blob: Blob): Promise<string> => {
     const arrayBuffer = await blob.arrayBuffer()
@@ -574,8 +598,13 @@ export default function AudioTestPanel() {
   useEffect(() => {
     return () => {
       window.speechSynthesis.cancel()
-      if (streamSpeakTimerRef.current) clearTimeout(streamSpeakTimerRef.current)
-      if (vadRecorderRef.current) try { vadRecorderRef.current.destroy?.() } catch {}
+      if (vadRecorderRef.current) {
+        const recorder = vadRecorderRef.current
+        vadRecorderRef.current = null
+        void recorder.destroy().catch((error: unknown) => {
+          console.error('[VAD] Cleanup failed:', error)
+        })
+      }
     }
   }, [])
 
@@ -591,6 +620,7 @@ export default function AudioTestPanel() {
   return (
     <div style={box}>
       <h1 style={{ color: '#4a90d9' }}>🎤 Voice Assistant</h1>
+      {modelLoadingMsg && <p style={{ color: '#888', fontSize: 13 }}>{modelLoadingMsg}</p>}
       <p style={{ color: '#888', fontSize: 13 }}>
         Stonic-style: Bas bolein — koi command prefix nahi, koi wake word nahi
       </p>

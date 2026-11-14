@@ -1,3 +1,4 @@
+import { dateFromMillis, formatDateTime, nowDate, nowMillis } from '../../lib/date'
 import os from 'node:os'
 import si from 'systeminformation'
 
@@ -23,23 +24,11 @@ export const BASIC_TOOLS = [
 
 // ── Handlers ───────────────────────────────────────────────────────────────
 export async function getTime(): Promise<string> {
-  const now = new Date()
-  return now.toLocaleTimeString('en-US', {
-    hour: 'numeric',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: true,
-  })
+  return formatDateTime(nowDate(), 'h:mm:ss a')
 }
 
 export async function getDate(): Promise<string> {
-  const now = new Date()
-  return now.toLocaleDateString('en-US', {
-    weekday: 'long',
-    year: 'numeric',
-    month: 'long',
-    day: 'numeric',
-  })
+  return formatDateTime(nowDate(), 'EEEE, MMMM d, yyyy')
 }
 
 export async function getSystemStatus(): Promise<string> {
@@ -56,15 +45,8 @@ export async function getSystemStatus(): Promise<string> {
     const ramPct = ((mem.used / mem.total) * 100).toFixed(1)
     
     // ✅ Actual boot time (Fast Startup ke bawajood)
-    const bootTime = new Date(Date.now() - time.uptime * 1000)
-    const bootStr = bootTime.toLocaleString('en-US', {
-      weekday: 'short',
-      month: 'short',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true,
-    })
+    const bootTime = dateFromMillis(nowMillis() - time.uptime * 1000)
+    const bootStr = formatDateTime(bootTime, 'EEE, MMM d, h:mm a')
     
     const uptimeHrs = (time.uptime / 3600).toFixed(1)
 

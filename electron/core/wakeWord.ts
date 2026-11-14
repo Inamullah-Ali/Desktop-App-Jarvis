@@ -1,3 +1,4 @@
+import { nowMillis } from '../../lib/date'
 import { OpenWakeWord } from 'openwakeword-web'
 import { Microphone } from 'openwakeword-web/microphone'
 import { EventEmitter } from 'node:events'
@@ -29,7 +30,7 @@ export class WakeWordDetector extends EventEmitter {
         wakewordModels: ['hey_jarvis'], // ✅ Pre-trained "Hey Jarvis" model
         threshold: 0.5,                 // Detection sensitivity (0.5 default)
         onDetection: ({ label, score }: any) => {
-          const now = Date.now()
+          const now = nowMillis()
           if (now - this.lastDetection < this.cooldownMs) return   // Cooldown
 
           this.lastDetection = now

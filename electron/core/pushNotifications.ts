@@ -1,9 +1,9 @@
+import { firestoreServerTimestamp } from '../../lib/date'
 import {
   addDoc,
   collection,
   doc,
   getDoc,
-  serverTimestamp,
   setDoc,
   updateDoc,
   type DocumentReference,
@@ -63,8 +63,8 @@ export async function sendTestPushNotification(): Promise<string> {
     body,
     type: 'push_test',
     read: false,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+    createdAt: firestoreServerTimestamp(),
+    updatedAt: firestoreServerTimestamp(),
   })
   await sendPushNotification(userId, notificationRef.id, title, body, 'push_test')
   return 'Expo accepted the test push. Delivery to the phone can take a few seconds.'
@@ -84,8 +84,8 @@ export async function notifyDesktopDeviceStatus(
     type: 'device_status',
     deviceStatus: status,
     read: false,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+    createdAt: firestoreServerTimestamp(),
+    updatedAt: firestoreServerTimestamp(),
   })
   await sendPushNotification(userId, notificationRef.id, title, body, 'device_status')
 }
@@ -125,8 +125,8 @@ export async function notifyDesktopTask(toolNames: string[]): Promise<void> {
     body,
     type: 'desktop_task',
     read: false,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
+    createdAt: firestoreServerTimestamp(),
+    updatedAt: firestoreServerTimestamp(),
   })
   await sendPushNotification(userId, notificationRef.id, title, body, 'desktop_task')
 }
@@ -195,7 +195,7 @@ export function notifyDesktopDownload(event: DesktopDownloadProgress): Promise<v
     received,
     total: event.total ?? null,
     fileName: name,
-    updatedAt: serverTimestamp(),
+    updatedAt: firestoreServerTimestamp(),
   }
   const shouldSendPush = isNew || isTerminal
 
@@ -208,7 +208,7 @@ export function notifyDesktopDownload(event: DesktopDownloadProgress): Promise<v
       await setDoc(record.ref, {
         ...notification,
         read: false,
-        createdAt: serverTimestamp(),
+        createdAt: firestoreServerTimestamp(),
       })
       record.initialized = true
     }

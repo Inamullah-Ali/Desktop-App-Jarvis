@@ -1,3 +1,4 @@
+import { nowMillis } from '../../lib/date'
 import { GoogleGenAI } from '@google/genai'
 import { getGeminiKey } from './configManager'
 
@@ -10,40 +11,35 @@ export const LIVE = 'live'
 // Model ladders — gemini.py se exactly copied
 const LADDERS: Record<string, string[]> = {
   [FAST]: [
-    LIVE, 
+    'gemini-3.8-flash',
     'gemini-3.5-flash-lite',
-    'gemini-3.8-flash',           // ← Yahan naya model
     'gemini-3.5-flash',
     'gemini-3.1-flash-lite',
-    'gemini-flash-lite-latest',
-    'gemini-2.5-flash',
     'gemini-3.6-flash',
-    'gemini-3-flash-preview',
+    'gemini-2.5-flash',
   ],
   [SMART]: [
-    LIVE, 
-    'gemini-3.8-flash',           // ← Yahan bhi
+    'gemini-3.8-flash',
+    'gemini-3.1-pro-preview',
+    'gemini-3.6-flash',
     'gemini-3.5-flash',
+    'gemini-3-flash-preview',
     'gemini-3.1-flash-lite',
     'gemini-2.5-flash',
-    'gemini-3.6-flash',
-    'gemini-3-flash-preview',
-    'gemini-flash-latest',
   ],
   [SEARCH]: [
-    'gemini-3.5-flash',
-    'gemini-3.8-flash',           // ← Yahan bhi
+    'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
     'gemini-2.5-flash',
-    'gemini-flash-latest',
   ],
 }
 
 export const LIVE_MODELS = [
-  'models/gemini-3.1-flash-live-preview',
-  'models/gemini-2.5-flash-native-audio-preview-12-2025',
+  'gemini-3.8-live',
+  'gemini-3.1-flash-live-preview',
+  'gemini-2.5-flash-native-audio-preview-12-2025',
 ]
-
-const LIVE_FALLBACK = 'models/gemini-3.1-flash-live-preview'
 
 // ── Cooldowns ──────────────────────────────────────────────────────────────
 const COOLDOWN_SECONDS = 300        // 5 min — quota
@@ -53,12 +49,12 @@ const UNAVAILABLE_SECONDS = 30 * 60 // 30 min — 503/504
 const cooldown = new Map<string, number>()
 
 function cool(model: string, seconds: number = COOLDOWN_SECONDS): void {
-  cooldown.set(model, Date.now() + seconds * 1000)
+  cooldown.set(model, nowMillis() + seconds * 1000)
 }
 
 function isCooling(model: string): boolean {
   const until = cooldown.get(model)
-  if (until && Date.now() < until) return true
+  if (until && nowMillis() < until) return true
   cooldown.delete(model)
   return false
 }
@@ -82,10 +78,12 @@ export function isGoneError(err: string): boolean {
 
 // ── Live Model Helpers ─────────────────────────────────────────────────────
 export function liveModel(): string {
-  for (const m of LIVE_MODELS) {
-    if (!isCooling(m)) return m
-  }
-  return LIVE_MODELS[0]
+  return liveModels()[0]
+}
+
+export function liveModels(): string[] {
+  const available = LIVE_MODELS.filter((model) => !isCooling(model))
+  return available.length > 0 ? available : LIVE_MODELS
 }
 
 export function noteLiveFailure(model: string, err: string): boolean {
@@ -99,6 +97,11 @@ export function noteLiveFailure(model: string, err: string): boolean {
     console.log(`[Gemini] Live model ${model} is unavailable to this key`)
     return true
   }
+  if (isUnavailableError(err)) {
+    cool(model, UNAVAILABLE_SECONDS)
+    console.log(`[Gemini] Live model ${model} is temporarily unavailable — switching`)
+    return true
+  }
   return false
 }
 
@@ -109,38 +112,15 @@ const MIN_TIMEOUT_MS = 10_000
 export function getClient(timeoutMs: number = DEFAULT_TIMEOUT_MS): GoogleGenAI {
   const key = getGeminiKey()
   if (!key) throw new Error('no Gemini API key is configured')
-  return new GoogleGenAI({ apiKey: key })
+  return new GoogleGenAI({
+    apiKey: key,
+    httpOptions: { timeout: Math.max(timeoutMs, MIN_TIMEOUT_MS) },
+  })
 }
-
-// ── One-Shot System Prompt ─────────────────────────────────────────────────
-const ONE_SHOT_SYSTEM = 
-  'You are a data-processing function, not an assistant and not in a ' +
-  'conversation. There is no person listening to you. Produce exactly the ' +
-  'output the request asks for and nothing else: no greeting, no ' +
-  'acknowledgement, no \'Understood\', no explanation, no closing remark, no ' +
-  'restating of the question. If the request asks for JSON, emit only the ' +
-  'JSON. If it asks for code, emit only the code. If it asks for one word, ' +
-  'emit that one word. Preserve the exact spelling, punctuation, capitals ' +
-  'and whitespace of anything you are asked to copy or return.'
 
 // ── Reply Shape ────────────────────────────────────────────────────────────
 export interface GeminiReply {
   text: string
-}
-
-// ── One-Shot Live Call ─────────────────────────────────────────────────────
-// NOTE: Live API in JS SDK works differently from Python. Ye simplified version
-// hai jo sirf text return karta hai. Audio Live session main.ts mein banega.
-async function liveCall(
-  contents: any,
-  config: any,
-  timeoutMs: number,
-  key: string,
-): Promise<GeminiReply | null> {
-  // JS SDK mein Live API ke liye alag client chahiye
-  // Filhaal hum ise skip kar rahe hain — REST ladder use karenge
-  // Baad mein (Phase 3) mein poora Live session banayenge
-  throw new Error('Live one-shot not yet implemented in JS SDK')
 }
 
 // ── Main Call ──────────────────────────────────────────────────────────────
@@ -170,12 +150,14 @@ export async function callGemini(
   for (const model of finalLadder) {
     try {
       if (model === LIVE) {
-        // Live one-shot abhi skip — REST par gir jao
-        throw new Error('Live one-shot not implemented')
+        continue
       }
 
       if (!client) {
-        client = new GoogleGenAI({ apiKey: resolvedKey })
+        client = new GoogleGenAI({
+          apiKey: resolvedKey,
+          httpOptions: { timeout: Math.max(timeoutMs, MIN_TIMEOUT_MS) },
+        })
       }
 
       const response = await client.models.generateContent({

@@ -1,5 +1,5 @@
+import { nowMillis } from '../../lib/date'
 import { getGeminiKey } from './configManager'
-import { buildSystemPrompt } from './promptBuilder'
 
 // ── Retry Configuration ────────────────────────────────────────────────────
 const MAX_RETRIES = 3                    // Har model ke liye 3 koshish
@@ -40,7 +40,7 @@ function isRetryable(status: number | null): boolean {
 
 // ── Helper: Kab next model par jana hai ────────────────────────────────────
 function isModelGone(status: number | null): boolean {
-  return status === 404
+  return status === 403 || status === 404
 }
 
 // ── Main Function: Audio → Text (Streaming + Retry) ────────────────────────
@@ -54,7 +54,10 @@ export async function geminiAudioToTextStream(
   if (!key) throw new Error('No Gemini API key configured')
 
   const { GoogleGenAI } = await import('@google/genai')
-  const client = new GoogleGenAI({ apiKey: key })
+  const client = new GoogleGenAI({
+    apiKey: key,
+    httpOptions: { timeout: timeoutMs },
+  })
 
   // ✅ SIRF TRANSCRIPTION — jawab nahi
   const transcriptionInstruction =
@@ -64,41 +67,53 @@ export async function geminiAudioToTextStream(
     'add commentary, greetings, or acknowledgments. Just output the ' +
     'exact words the speaker said.'
 
-  const models = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']
+  const models = [
+    'gemini-3.5-transcribe',
+    'gemini-3.8-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+  ]
 
   let lastError: any = null
   for (const model of models) {
-    try {
-      console.log(`[GeminiAudio] Transcribing with ${model}...`)
-      const start = Date.now()
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+      try {
+        console.log(`[GeminiAudio] Transcribing with ${model} (attempt ${attempt}/${MAX_RETRIES})...`)
+        const start = nowMillis()
 
-      const response = await client.models.generateContent({
-        model,
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              { inlineData: { mimeType, data: base64Audio } },
-              { text: 'Transcribe this audio. Output only the transcription.' },
-            ],
-          },
-        ],
-        config: {
-          systemInstruction: transcriptionInstruction,
-        } as any,
-      })
+        const response = await client.models.generateContent({
+          model,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { inlineData: { mimeType, data: base64Audio } },
+                { text: "Transcribe this audio. Keep the speaker's original language and wording. Output only the transcription." },
+              ],
+            },
+          ],
+          config: {
+            systemInstruction: transcriptionInstruction,
+          } as any,
+        })
 
-      const text = (response.text || '').trim()
-      if (text) {
-        console.log(`[GeminiAudio] ✅ Transcribed in ${((Date.now() - start) / 1000).toFixed(1)}s`)
-        onChunk(text)
-        return text
+        const text = (response.text || '').trim()
+        if (text) {
+          console.log(`[GeminiAudio] ✅ Transcribed in ${((nowMillis() - start) / 1000).toFixed(1)}s`)
+          onChunk(text)
+          return text
+        }
+        throw new Error('Empty transcription')
+      } catch (e: any) {
+        lastError = e
+        const status = extractStatus(e)
+        console.warn(`[GeminiAudio] ${model} attempt ${attempt} failed: ${String(e?.message || e).slice(0, 100)}`)
+
+        if (isModelGone(status) || !isRetryable(status) || attempt === MAX_RETRIES) {
+          break
+        }
+        await new Promise((resolve) => setTimeout(resolve, backoffDelay(attempt)))
       }
-      throw new Error('Empty transcription')
-    } catch (e: any) {
-      lastError = e
-      console.log(`[GeminiAudio] ${model} failed: ${String(e?.message || e).slice(0, 100)}`)
-      continue
     }
   }
   throw lastError || new Error('All transcription models failed')

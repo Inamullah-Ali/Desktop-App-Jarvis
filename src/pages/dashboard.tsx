@@ -4,6 +4,7 @@ import TestGemini from '../components/TestGemini'
 import MemoryPanel from '../components/MemoryPanel'
 import { useAuthStore } from '../store/useauthstore'
 import { useState } from 'react'
+import { Button } from '@/components/ui/button'
 
 export default function Dashboard() {
   const logout = useAuthStore((s) => s.logout)
@@ -28,6 +29,7 @@ export default function Dashboard() {
   return (
     <div>
       <header style={{ display: 'flex', justifyContent: 'space-between', padding: 15, background: '#1a1a1a' }}>
+        <Button>Hello</Button>
         <h2 style={{ color: '#4a90d9', margin: 0 }}>🤖 JARVIS</h2>
         <div>
           <span style={{ color: '#aaa', marginRight: 15 }}>{user?.email}</span>

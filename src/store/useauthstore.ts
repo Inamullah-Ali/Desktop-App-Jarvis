@@ -1,5 +1,12 @@
+import { nowMillis } from '../../lib/date'
 import { auth, db } from '../../electron/core/firebase' // Apna path check karein
-import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut } from 'firebase/auth'
+import {
+  GoogleAuthProvider,
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signInWithCredential,
+  signOut,
+} from 'firebase/auth'
 import { doc, setDoc, getDoc } from 'firebase/firestore'
 import { create } from 'zustand'
 import { persist, createJSONStorage } from 'zustand/middleware'
@@ -15,6 +22,7 @@ interface AuthState {
   isLoggedIn: boolean
   user: User | null
   login: (email: string, password: string) => Promise<void>
+  loginWithGoogle: () => Promise<void>
   signup: (name: string, email: string, phone: string, password: string) => Promise<void>
   logout: () => Promise<void>
 }
@@ -30,11 +38,46 @@ export const useAuthStore = create<AuthState>()(
           const result = await signInWithEmailAndPassword(auth, email, password)
           const userDoc = await getDoc(doc(db, 'users', result.user.uid))
           const userData = userDoc.exists() ? (userDoc.data() as User) : null
+          await window.jarvis.userLoggedIn(result.user.uid)
           
           set({ 
             isLoggedIn: true, 
             user: userData ? { ...userData, uid: result.user.uid } : null 
           })
+        } catch (error) {
+          set({ isLoggedIn: false, user: null })
+          throw error
+        }
+      },
+
+      loginWithGoogle: async () => {
+        try {
+          const clientId = import.meta.env.VITE_GOOGLE_DESKTOP_CLIENT_ID
+          if (!clientId) {
+            throw new Error('Set VITE_GOOGLE_DESKTOP_CLIENT_ID in the project .env file.')
+          }
+
+          const tokens = await window.jarvis.googleLoginWithSystemBrowser(clientId)
+          const credential = GoogleAuthProvider.credential(null, tokens.accessToken)
+          const result = await signInWithCredential(auth, credential)
+          const firebaseUser = result.user
+          const userRef = doc(db, 'users', firebaseUser.uid)
+          const userDoc = await getDoc(userRef)
+          const existingUser = userDoc.exists() ? (userDoc.data() as User) : null
+          const phone = existingUser?.phone || firebaseUser.phoneNumber
+          const userData: User = {
+            uid: firebaseUser.uid,
+            name: existingUser?.name || firebaseUser.displayName || 'Google User',
+            email: firebaseUser.email || existingUser?.email || '',
+            ...(phone ? { phone } : {}),
+          }
+
+          if (!userDoc.exists()) {
+            await setDoc(userRef, { ...userData, createdAt: nowMillis() })
+          }
+
+          await window.jarvis.userLoggedIn(firebaseUser.uid)
+          set({ isLoggedIn: true, user: userData })
         } catch (error) {
           set({ isLoggedIn: false, user: null })
           throw error
@@ -49,11 +92,12 @@ export const useAuthStore = create<AuthState>()(
             name,
             email,
             phone,
-            createdAt: Date.now()
+            createdAt: nowMillis()
           }
           
           // Firestore mein save karein
           await setDoc(doc(db, 'users', result.user.uid), newUser)
+          await window.jarvis.userLoggedIn(result.user.uid)
           set({ isLoggedIn: true, user: newUser })
         } catch (error) {
           set({ isLoggedIn: false, user: null })
@@ -62,8 +106,18 @@ export const useAuthStore = create<AuthState>()(
       },
 
       logout: async () => {
-        await signOut(auth)
-        set({ isLoggedIn: false, user: null })
+        await window.jarvis.chatStopVoice()
+        const currentUserId = auth.currentUser?.uid
+        await window.jarvis.userLoggedIn('')
+        try {
+          await signOut(auth)
+          set({ isLoggedIn: false, user: null })
+        } catch (error) {
+          if (currentUserId && auth.currentUser?.uid === currentUserId) {
+            await window.jarvis.userLoggedIn(currentUserId)
+          }
+          throw error
+        }
       },
     }),
     {

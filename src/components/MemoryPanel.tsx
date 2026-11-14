@@ -1,4 +1,5 @@
-import { useState, useEffect } from 'react'
+import { nowDate, toISOString } from '../../lib/date'
+import { useState, useEffect, useRef } from 'react'
 
 interface MemoryEntry {
   category: string
@@ -33,6 +34,7 @@ const QUICK_ADD = [
 ]
 
 export default function MemoryPanel() {
+  const backupInputRef = useRef<HTMLInputElement>(null)
   const [entries, setEntries] = useState<MemoryEntry[]>([])
   const [profileData, setProfileData] = useState<Record<string, string>>({})
   const [manualKey, setManualKey] = useState('')
@@ -158,6 +160,40 @@ export default function MemoryPanel() {
     setSearchResult(result)
   }
 
+  const exportBackup = async () => {
+    try {
+      const backup = await window.jarvis.memoryExportBackup()
+      const url = URL.createObjectURL(new Blob([backup], { type: 'application/json' }))
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = `jarvice-brain-backup-${toISOString(nowDate()).slice(0, 10)}.json`
+      anchor.click()
+      URL.revokeObjectURL(url)
+      setMessage('✅ Brain JSON backup download ho gaya')
+    } catch (error) {
+      console.error('[Memory] Backup export failed:', error)
+      setMessage(`❌ Backup export nahi ho saka: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  const importBackup = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget
+    const file = input.files?.[0]
+    if (!file) return
+    try {
+      const result = await window.jarvis.memoryImportBackup(await file.text())
+      await refresh()
+      setMessage(result.cloudSynced
+        ? `✅ Backup merge aur Firestore sync ho gaya; ${result.chatMessages} chat messages`
+        : `✅ Backup local Brain mein merge ho gaya; ${result.chatMessages} chat messages ka Firestore sync pending hai, agle login par retry hoga`)
+    } catch (error) {
+      console.error('[Memory] Backup import failed:', error)
+      setMessage(`❌ Backup import/sync nahi ho saka: ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      input.value = ''
+    }
+  }
+
   const grouped = entries.reduce((acc, e) => {
     if (!acc[e.category]) acc[e.category] = []
     acc[e.category].push(e)
@@ -213,6 +249,22 @@ export default function MemoryPanel() {
     <div style={box}>
       <h1 style={{ color: '#4a90d9' }}>🧠 Memory Panel</h1>
       <p style={{ color: '#888' }}>JARVIS ne aap ke baare mein kya yaad rakha hai</p>
+
+      <div style={section}>
+        <h3>💾 Brain Backup</h3>
+        <p style={{ color: '#888', fontSize: 13, marginTop: 0 }}>
+          JSON backup mein remembered facts aur poori chat history hoti hai. Isay doosre PC ya account par import kar sakte hain.
+        </p>
+        <button onClick={exportBackup} style={btn}>⬇️ Export JSON</button>
+        <button onClick={() => backupInputRef.current?.click()} style={btnGreen}>⬆️ Import JSON</button>
+        <input
+          ref={backupInputRef}
+          type="file"
+          accept=".json,application/json"
+          onChange={importBackup}
+          style={{ display: 'none' }}
+        />
+      </div>
 
       {/* ═══ User Profile Form ═══ */}
       <div style={section}>

@@ -1,14 +1,90 @@
 import { spawn, exec } from 'node:child_process'
 import { promisify } from 'node:util'
-import fs from 'node:fs'
+import { statSync } from 'node:fs'
 import path from 'node:path'
 import { shell } from 'electron'
 import os from 'node:os'
 
 const execAsync = promisify(exec)
 
+interface OpenDesktopApp {
+  processId: number
+  processName: string
+  windowTitle: string
+}
+
+async function runPowerShell(script: string, timeoutMs = 10_000): Promise<string> {
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  const { stdout } = await execAsync(
+    `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${encoded}`,
+    { timeout: timeoutMs, windowsHide: true },
+  )
+  return stdout.trim()
+}
+
+function isOpenDesktopApp(value: unknown): value is OpenDesktopApp {
+  if (typeof value !== 'object' || value === null) return false
+  return 'processId' in value
+    && typeof value.processId === 'number'
+    && 'processName' in value
+    && typeof value.processName === 'string'
+    && 'windowTitle' in value
+    && typeof value.windowTitle === 'string'
+}
+
+function parseOpenDesktopApps(output: string): OpenDesktopApp[] {
+  const parsed: unknown = JSON.parse(output)
+  if (!Array.isArray(parsed) || !parsed.every(isOpenDesktopApp)) {
+    throw new Error('Windows returned an invalid open-app list.')
+  }
+  return parsed
+}
+
+function getOpenAppsPowerShellScript(): string {
+  return `
+$ErrorActionPreference = 'Stop'
+$excludedProcessId = ${process.pid}
+$apps = @(Get-Process -ErrorAction Stop | Where-Object {
+  $_.MainWindowHandle -ne 0 -and $_.Id -ne $excludedProcessId -and $_.ProcessName -ne 'explorer'
+} | ForEach-Object {
+  [pscustomobject]@{
+    processId = $_.Id
+    processName = $_.ProcessName
+    windowTitle = $_.MainWindowTitle
+  }
+} | Sort-Object processName, processId)
+ConvertTo-Json -InputObject $apps -Compress
+  `.trim()
+}
+
+async function getOpenDesktopApps(): Promise<OpenDesktopApp[]> {
+  return parseOpenDesktopApps(await runPowerShell(getOpenAppsPowerShellScript()))
+}
+
 // ── URL Prefix ─────────────────────────────────────────────────────────────
 const URL_PREFIX = '__URL__'
+const KNOWN_FOLDERS: Record<string, string> = {
+  desktop: 'Desktop',
+  'desktop folder': 'Desktop',
+  downloads: 'Downloads',
+  'download folder': 'Downloads',
+  'downloads folder': 'Downloads',
+  'my downloads': 'Downloads',
+  documents: 'Documents',
+  'document folder': 'Documents',
+  'documents folder': 'Documents',
+  'my documents': 'Documents',
+  pictures: 'Pictures',
+  'pictures folder': 'Pictures',
+  'my pictures': 'Pictures',
+  music: 'Music',
+  'music folder': 'Music',
+  videos: 'Videos',
+  'video folder': 'Videos',
+  'videos folder': 'Videos',
+  home: '',
+  'home folder': '',
+}
 
 // ── UWP Cache (runtime detection) ──────────────────────────────────────────
 // Pehli baar detect hone ke baad, yaad rakhein
@@ -33,6 +109,7 @@ const APP_ALIASES: Record<string, string> = {
   'google chrome': 'chrome',
   firefox: 'firefox',
   edge: 'msedge',
+  'microsoft edge': 'msedge',
   brave: 'brave',
   opera: 'opera',
 
@@ -114,8 +191,8 @@ const APP_ALIASES: Record<string, string> = {
 export const OPEN_APP_TOOL = {
   name: 'open_app',
   description:
-    'Opens any application OR website on the computer. Use this whenever ' +
-    'the user asks to open, launch, or start any app, website, or program. ' +
+    'Opens any application, website, or existing folder on the computer. Use this whenever ' +
+    'the user asks to open, launch, or start an app, website, program, or folder path. ' +
     'For websites (YouTube, Gmail, Facebook, etc.) the URL will open in ' +
     'the default browser. For WhatsApp: if the app is installed, it opens ' +
     'the app; otherwise it opens WhatsApp Web. Always call this tool — ' +
@@ -131,6 +208,47 @@ export const OPEN_APP_TOOL = {
       },
     },
     required: ['app_name'],
+  },
+}
+
+export const CLOSE_APP_TOOL = {
+  name: 'close_app',
+  description:
+    'Gracefully closes one open desktop application by name, File Explorer folder window by its exact full path, or a file window by its full path or visible title. ' +
+    'Use close_all_apps when the user asks to close all open apps. ' +
+    'Do not claim it closed unless the tool confirms the application window is closed.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      app_name: {
+        type: 'STRING',
+        description:
+          "App name (e.g. 'Chrome'), exact full path of an open folder, or full path/title of an open file window.",
+      },
+    },
+    required: ['app_name'],
+  },
+}
+
+export const LIST_OPEN_APPS_TOOL = {
+  name: 'list_open_apps',
+  description:
+    'Lists other desktop applications that currently have visible windows, excluding Jarvis and the Windows desktop shell. ' +
+    'Use this when the user asks which apps are open or asks you to check their open apps.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {},
+  },
+}
+
+export const CLOSE_ALL_APPS_TOOL = {
+  name: 'close_all_apps',
+  description:
+    'Gracefully asks every currently open desktop application to close, without force-killing processes. ' +
+    'Keeps Jarvis and the Windows desktop shell open, and reports any app that remains open.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {},
   },
 }
 
@@ -319,6 +437,37 @@ export async function openApp(
     return 'No application name provided.'
   }
 
+  const folderKey = appName.toLowerCase().trim().replace(/\s+/g, ' ')
+  const knownFolder = KNOWN_FOLDERS[folderKey]
+  if (knownFolder !== undefined) {
+    const folderPath = knownFolder ? path.join(os.homedir(), knownFolder) : os.homedir()
+    try {
+      const error = await shell.openPath(folderPath)
+      if (error) return `Could not open the ${knownFolder || 'home'} folder: ${error}`
+      console.log(`[open_app] Opened folder: ${folderPath}`)
+      return `Opened ${knownFolder || 'home'} folder.`
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      console.error(`[open_app] Could not open folder "${folderPath}":`, error)
+      return `Could not open folder: ${message}`
+    }
+  }
+
+  try {
+    const folderPath = path.resolve(appName)
+    if (statSync(folderPath).isDirectory()) {
+      const error = await shell.openPath(folderPath)
+      if (error) return `Could not open folder ${folderPath}: ${error}`
+      console.log(`[open_app] Opened folder: ${folderPath}`)
+      return `Opened folder: ${folderPath}`
+    }
+  } catch (error: unknown) {
+    if (!(error instanceof Error) || !('code' in error) || !['ENOENT', 'ENOTDIR'].includes(String(error.code))) {
+      console.error(`[open_app] Could not inspect folder "${appName}":`, error)
+      return `Could not open folder: ${error instanceof Error ? error.message : String(error)}`
+    }
+  }
+
   const platform = os.platform()
   if (platform !== 'win32') {
     return `open_app currently supports Windows only. Detected: ${platform}`
@@ -371,4 +520,260 @@ export async function openApp(
     `Could not confirm that ${appName} launched. ` +
     `It may still be loading, or it might not be installed.`
   )
+}
+
+export async function listOpenApps(): Promise<string> {
+  if (os.platform() !== 'win32') {
+    return `list_open_apps currently supports Windows only. Detected: ${os.platform()}`
+  }
+
+  try {
+    const apps = await getOpenDesktopApps()
+    if (apps.length === 0) return 'Koi doosri open desktop app nahi mili.'
+    return `Open desktop apps (${apps.length}):\n${apps
+      .map((app) => `- ${app.windowTitle || app.processName} (${app.processName})`)
+      .join('\n')}`
+  } catch (error: unknown) {
+    console.error('[list_open_apps] Could not list open apps:', error)
+    const message = error instanceof Error ? error.message : String(error)
+    return `Open apps ki list nahi mil saki: ${message}`
+  }
+}
+
+interface PowerShellCloseResult {
+  processId: number
+  closeRequested: boolean
+  status: 'closed' | 'still_open' | 'not_closed'
+  error: string
+}
+
+function isPowerShellCloseResult(value: unknown): value is PowerShellCloseResult {
+  if (typeof value !== 'object' || value === null) return false
+  return 'processId' in value
+    && typeof value.processId === 'number'
+    && 'closeRequested' in value
+    && typeof value.closeRequested === 'boolean'
+    && 'status' in value
+    && (value.status === 'closed' || value.status === 'still_open' || value.status === 'not_closed')
+    && 'error' in value
+    && typeof value.error === 'string'
+}
+
+async function closeVisibleApps(apps: OpenDesktopApp[]): Promise<(OpenDesktopApp & PowerShellCloseResult)[]> {
+  if (apps.length === 0) return []
+  const processIds = [...new Set(apps.map((app) => app.processId))].join(', ')
+  const psScript = `
+$ErrorActionPreference = 'Stop'
+$processIds = @(${processIds})
+$requested = @(
+  foreach ($processId in $processIds) {
+    $closeRequested = $false
+    $errorMessage = ''
+    $target = Get-Process -Id $processId -ErrorAction SilentlyContinue
+    if (-not $target -or $target.MainWindowHandle -eq 0) {
+      [pscustomobject]@{
+        processId = $processId
+        closeRequested = $true
+        error = ''
+      }
+      continue
+    }
+    try {
+      $closeRequested = [bool]$target.CloseMainWindow()
+    } catch {
+      $errorMessage = $_.Exception.Message
+    }
+    [pscustomobject]@{
+      processId = $processId
+      closeRequested = $closeRequested
+      error = $errorMessage
+    }
+  }
+)
+if ($requested.Count -gt 0) { Start-Sleep -Seconds 2 }
+$results = @(
+  foreach ($result in $requested) {
+    $remaining = @(Get-Process -Id $result.processId -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 })
+    $status = if ($remaining.Count -eq 0) { 'closed' } elseif ($result.closeRequested) { 'still_open' } else { 'not_closed' }
+    [pscustomobject]@{
+      processId = $result.processId
+      closeRequested = $result.closeRequested
+      status = $status
+      error = $result.error
+    }
+  }
+)
+ConvertTo-Json -InputObject $results -Compress
+  `.trim()
+
+  const output = await runPowerShell(psScript, 15_000)
+  const parsed: unknown = JSON.parse(output)
+  if (!Array.isArray(parsed)) {
+    throw new Error('Windows returned an invalid close-app result.')
+  }
+
+  const results = parsed.filter(isPowerShellCloseResult)
+  if (results.length !== parsed.length || results.length !== apps.length) {
+    throw new Error('Windows returned an invalid close-app result.')
+  }
+
+  const appsById = new Map(apps.map((app) => [app.processId, app]))
+  return results.map((result) => {
+    const app = appsById.get(result.processId)
+    if (!app) throw new Error(`Windows returned an unknown process ID: ${result.processId}`)
+    return { ...app, ...result }
+  })
+}
+
+function summarizeAppClosures(results: (OpenDesktopApp & PowerShellCloseResult)[]): string {
+  const closed = results.filter((result) => result.status === 'closed')
+  const notClosed = results.filter((result) => result.status !== 'closed')
+  return [
+    `Band hui: ${closed.length}/${results.length} apps.`,
+    ...notClosed.map((app) => {
+      const title = app.windowTitle || app.processName
+      const detail = app.error || (app.status === 'still_open' ? 'window abhi bhi open hai' : 'close request qabool nahi hui')
+      return `- ${title}: ${detail}`
+    }),
+  ].join('\n')
+}
+
+function quotePowerShell(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`
+}
+
+async function closeExplorerFolder(folderPath: string): Promise<{ matched: number; remaining: number }> {
+  const script = `
+$ErrorActionPreference = 'Stop'
+$targetPath = [System.IO.Path]::GetFullPath(${quotePowerShell(folderPath)})
+$shell = New-Object -ComObject Shell.Application
+function Get-TargetFolderWindows {
+  @(
+    foreach ($window in $shell.Windows()) {
+      try {
+        $openPath = [string]$window.Document.Folder.Self.Path
+        if ($openPath -and [string]::Equals(
+          [System.IO.Path]::GetFullPath($openPath),
+          $targetPath,
+          [System.StringComparison]::OrdinalIgnoreCase
+        )) { $window }
+      } catch {
+        continue
+      }
+    }
+  )
+}
+$matches = @(Get-TargetFolderWindows)
+$matchedCount = $matches.Count
+foreach ($window in $matches) { $window.Quit() }
+if ($matchedCount -gt 0) { Start-Sleep -Seconds 2 }
+$remainingCount = @(Get-TargetFolderWindows).Count
+[pscustomobject]@{ matched = $matchedCount; remaining = $remainingCount } | ConvertTo-Json -Compress
+  `.trim()
+  const output = await runPowerShell(script, 15_000)
+  const result: unknown = JSON.parse(output)
+  if (typeof result !== 'object' || result === null || !('matched' in result)
+    || typeof result.matched !== 'number' || !('remaining' in result)
+    || typeof result.remaining !== 'number') {
+    throw new Error('Windows returned an invalid File Explorer close result.')
+  }
+  return { matched: result.matched, remaining: result.remaining }
+}
+
+export async function closeApp(args: Record<string, any>): Promise<string> {
+  const appName = String(args?.app_name || '').trim()
+  if (!appName) return 'Kis application ko band karna hai?'
+  if (os.platform() !== 'win32') {
+    return `close_app currently supports Windows only. Detected: ${os.platform()}`
+  }
+  if (/^(all|all apps|all applications|all open apps|all open applications|all running apps|every app|every open app|everything)$/i.test(appName)) {
+    return closeAllApps()
+  }
+
+  let folderPath = ''
+  let filePath = ''
+  try {
+    const resolvedPath = path.resolve(appName)
+    const details = statSync(resolvedPath)
+    if (details.isDirectory()) {
+      folderPath = resolvedPath
+    } else if (details.isFile()) filePath = resolvedPath
+  } catch (error: unknown) {
+    if (!(error instanceof Error) || !('code' in error) || !['ENOENT', 'ENOTDIR'].includes(String(error.code))) {
+      console.error(`[close_app] Could not inspect folder "${appName}":`, error)
+      return `Could not close folder: ${error instanceof Error ? error.message : String(error)}`
+    }
+  }
+  if (folderPath) {
+    try {
+      const result = await closeExplorerFolder(folderPath)
+      if (result.remaining === 0 && result.matched > 0) {
+        return `Folder window band kar di: ${folderPath}`
+      }
+      if (result.remaining > 0) {
+        return `Folder mila lekin band nahi hua: ${folderPath} (${result.remaining} window(s) still open).`
+      }
+      return `Is path ka koi open File Explorer folder nahi mila: ${folderPath}`
+    } catch (error: unknown) {
+      console.error(`[close_app] Could not close folder "${folderPath}":`, error)
+      return `Folder band karne mein masla hua: ${error instanceof Error ? error.message : String(error)}`
+    }
+  }
+  const normalized = normalizeAppName(appName)
+  if (normalized.startsWith(URL_PREFIX)) {
+    return `${appName} website hai, desktop app nahi. Browser tab band karne ke liye browser_control use karo.`
+  }
+
+  const isUwpApp = normalized.startsWith('__UWP__')
+  const appKey = isUwpApp ? normalized.slice('__UWP__'.length) : ''
+  const processName = path.basename(isUwpApp ? appKey : normalized).replace(/\.exe$/i, '').toLowerCase()
+  if (processName === 'explorer' || ['explorer', 'windows explorer', 'file explorer'].includes(appName.toLowerCase())) {
+    return 'Windows desktop shell ko band nahi kiya, taake desktop aur taskbar chalte rahein.'
+  }
+
+  try {
+    const apps = await getOpenDesktopApps()
+    const query = appName.toLowerCase()
+    const fileName = filePath ? path.basename(filePath) : path.extname(appName) ? path.basename(appName) : ''
+    const fileTitles = fileName
+      ? [fileName.toLowerCase(), path.parse(fileName).name.toLowerCase()].filter(Boolean)
+      : []
+    const matches = apps.filter((app) => {
+      const runningName = app.processName.toLowerCase()
+      const title = app.windowTitle.trim().toLowerCase()
+      if (fileTitles.length > 0) return fileTitles.some((fileTitle) => title.includes(fileTitle))
+      return (processName && runningName === processName)
+        || title === query
+        || (isUwpApp && title.includes(appKey.toLowerCase()))
+    })
+    if (matches.length === 0) {
+      return `${appName} ka koi open window nahi mila. Open apps ke naam dekhne ke liye list_open_apps use karo.`
+    }
+
+    const results = await closeVisibleApps(matches)
+    const notClosed = results.filter((result) => result.status !== 'closed')
+    return notClosed.length === 0
+      ? `${appName} band ho gaya.`
+      : `${appName} ke kuch windows band nahi huay:\n${summarizeAppClosures(notClosed)}`
+  } catch (error: unknown) {
+    console.error(`[close_app] Could not close ${appName}:`, error)
+    const message = error instanceof Error ? error.message : String(error)
+    return `${appName} ko band karne mein masla hua: ${message}`
+  }
+}
+
+export async function closeAllApps(): Promise<string> {
+  if (os.platform() !== 'win32') {
+    return `close_all_apps currently supports Windows only. Detected: ${os.platform()}`
+  }
+
+  try {
+    const apps = await getOpenDesktopApps()
+    if (apps.length === 0) return 'Koi doosri open desktop app nahi mili.'
+    return summarizeAppClosures(await closeVisibleApps(apps))
+  } catch (error: unknown) {
+    console.error('[close_all_apps] Could not close open apps:', error)
+    const message = error instanceof Error ? error.message : String(error)
+    return `Open apps band karne mein masla hua: ${message}`
+  }
 }

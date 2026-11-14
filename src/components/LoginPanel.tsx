@@ -1,3 +1,4 @@
+import { nowMillis } from '../../lib/date'
 import { useState } from 'react'
 import { createUserWithEmailAndPassword, signInWithEmailAndPassword } from 'firebase/auth'
 import { doc, setDoc } from 'firebase/firestore'// Make sure path is correct
@@ -42,7 +43,7 @@ export default function LoginPanel({ onLogin }: { onLogin: (user: any) => void }
           email: email,
           phone: phone,
           uid: user.uid,
-          createdAt: Date.now()
+          createdAt: nowMillis()
         })
 
         // 3. User ka personal collection banayein (Optional: Future ke liye)

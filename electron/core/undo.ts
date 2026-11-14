@@ -1,3 +1,4 @@
+import { formatTime, nowMillis } from '../../lib/date'
 // ── Undo Stack: Reversible actions ka record ──────────────────────────────
 interface UndoAction {
   id: string
@@ -15,10 +16,10 @@ export function pushUndo(
   undoFn: () => Promise<string> | string,
 ): void {
   const action: UndoAction = {
-    id: `undo_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    id: `undo_${nowMillis()}_${Math.random().toString(36).slice(2, 8)}`,
     description,
     undoFn,
-    timestamp: Date.now(),
+    timestamp: nowMillis(),
   }
   undoStack.push(action)
   console.log(`[Undo] 📝 Registered: ${description} (stack: ${undoStack.length})`)
@@ -56,11 +57,7 @@ export function undoHistory(): string[] {
   return [...undoStack]
     .reverse()
     .map((a, i) => {
-      const time = new Date(a.timestamp).toLocaleTimeString('en-US', {
-        hour: 'numeric',
-        minute: '2-digit',
-        hour12: true,
-      })
+      const time = formatTime(a.timestamp, 'h:mm a')
       return `${i + 1}. ${a.description} (${time})`
     })
 }

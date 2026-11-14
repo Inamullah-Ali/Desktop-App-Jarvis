@@ -1,9 +1,16 @@
+import { nowMillis } from '../../lib/date'
 import https from 'node:https'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
-import { BrowserWindow } from 'electron'
+import { BrowserWindow, shell } from 'electron'
 import { notifyDesktopDownload, type DesktopDownloadProgress } from '../core/pushNotifications'
+
+declare global {
+  interface Window {
+    __jarvisReportDownloadProgress?: (received: number, total: number) => Promise<void>
+  }
+}
 
 function emitDownloadProgress(event: DesktopDownloadProgress): void {
   BrowserWindow.getAllWindows().forEach((window) => {
@@ -17,7 +24,7 @@ function emitDownloadProgress(event: DesktopDownloadProgress): void {
 // ══════════════════════════════════════════════════════════════════════════
 // ✅ DOWNLOAD QUEUE SYSTEM (Max 5 Concurrent)
 // ══════════════════════════════════════════════════════════════════════════
-const downloadQueue: Array<{ id: string, url: string, audioOnly: boolean, title: string }> = []
+const downloadQueue: Array<{ id: string, url: string, audioOnly: boolean, isPlaylist: boolean, title: string }> = []
 let activeDownloadsCount = 0
 const MAX_CONCURRENT_DOWNLOADS = 5
 
@@ -31,7 +38,7 @@ async function processDownloadQueue() {
   console.log(`[Queue] Starting: ${item.title} (Active: ${activeDownloadsCount}, Left: ${downloadQueue.length})`)
 
   try {
-    await executeDownload(item.id, item.url, item.audioOnly, item.title)
+    await executeDownload(item.id, item.url, item.audioOnly, item.isPlaylist, item.title)
   } catch (e) {
     console.error(`[Queue] Failed: ${item.title}`, e)
   } finally {
@@ -76,8 +83,15 @@ function decodeHtmlEntities(str: string): string {
 // ══════════════════════════════════════════════════════════════════════════
 export const GET_NEWS_TOOL = {
   name: 'get_news',
-  description: 'Gets live news headlines from Google News.',
-  parameters: { type: 'OBJECT', properties: { query: { type: 'STRING' }, count: { type: 'NUMBER' } }, required: [] },
+  description: 'Use this tool whenever the user asks for current/latest news or headlines, including news about a specific topic. Do not use web_search or google_search for news. Leave query empty for general headlines.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      query: { type: 'STRING', description: 'Optional news topic or search phrase. Leave empty for top headlines.' },
+      count: { type: 'NUMBER', description: 'Optional number of headlines to return, from 1 to 20.' },
+    },
+    required: [],
+  },
 }
 
 export async function getNews(args: Record<string, any>): Promise<string> {
@@ -93,7 +107,7 @@ export async function getNews(args: Record<string, any>): Promise<string> {
       const itemXml = match[1]
       const titleMatch = itemXml.match(/<title>([\s\S]*?)<\/title>/)
       if (titleMatch) {
-        let title = titleMatch[1].replace(/<!\[CDATA\[|\]\]>/g, '').trim()
+        const title = titleMatch[1].replace(/<!\[CDATA\[|\]\]>/g, '').trim()
         items.push({ title: decodeHtmlEntities(title) })
       }
     }
@@ -120,6 +134,26 @@ function findBrowserPath(): string | null {
   return null
 }
 
+async function openUrlInChrome(url: string): Promise<void> {
+  const browserPath = findBrowserPath()
+  if (!browserPath) {
+    await shell.openExternal(url)
+    return
+  }
+
+  const { spawn } = await import('node:child_process')
+  const chrome = spawn(browserPath, [url], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  })
+  await new Promise<void>((resolve, reject) => {
+    chrome.once('spawn', resolve)
+    chrome.once('error', reject)
+  })
+  chrome.unref()
+}
+
 function isChromeDebugRunning(): Promise<boolean> {
   return new Promise((resolve) => {
     const req = http.get('http://localhost:9222/json/version', { timeout: 2000 }, (res) => { res.resume(); resolve(res.statusCode === 200) })
@@ -135,12 +169,12 @@ async function launchChromeWithDebug(): Promise<void> {
   if (!fs.existsSync(debugProfileDir)) fs.mkdirSync(debugProfileDir, { recursive: true })
 
   const { spawn } = await import('node:child_process')
-  const child = spawn(browserPath, ['--remote-debugging-port=9222', '--remote-allow-origins=*', '--user-data-dir=' + debugProfileDir, '--no-first-run'], { detached: true, stdio: 'ignore' })
+  const child = spawn(browserPath, ['--remote-debugging-port=9222', '--remote-allow-origins=http://localhost:9222', '--user-data-dir=' + debugProfileDir, '--no-first-run'], { detached: true, stdio: 'ignore' })
   child.unref()
 
   const maxWait = 20000
-  const startTime = Date.now()
-  while (Date.now() - startTime < maxWait) {
+  const startTime = nowMillis()
+  while (nowMillis() - startTime < maxWait) {
     await new Promise((r) => setTimeout(r, 500))
     if (await isChromeDebugRunning()) return
   }
@@ -151,6 +185,107 @@ async function connectToExistingChrome(): Promise<any> {
   const { chromium } = await import('playwright')
   if (!(await isChromeDebugRunning())) await launchChromeWithDebug()
   return await chromium.connectOverCDP(CDP_ENDPOINT, { timeout: 15000 })
+}
+
+export const BROWSER_CONTROL_TOOL = {
+  name: 'browser_control',
+  description:
+    'Controls Jarvis-managed Chrome tabs for the user: list tabs, open a URL, navigate, go back or forward, reload, close a tab, or read the current page. ' +
+    'It does not click purchase/submit buttons or execute arbitrary scripts. For search use google_search or youtube_search.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      action: {
+        type: 'STRING',
+        description: 'list_tabs | open_url | navigate | back | forward | reload | close_tab | read_page',
+      },
+      url: { type: 'STRING', description: 'HTTP(S) URL for open_url or navigate' },
+      index: { type: 'NUMBER', description: 'Optional zero-based tab index; defaults to the most recently opened tab' },
+    },
+    required: ['action'],
+  },
+}
+
+function validateBrowserUrl(rawUrl: unknown): string {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) throw new Error('Provide an HTTP(S) URL.')
+  const url = new URL(rawUrl.trim())
+  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) {
+    throw new Error('Only HTTP and HTTPS web addresses are supported.')
+  }
+  return url.toString()
+}
+
+export async function browserControl(args: Record<string, unknown>): Promise<string> {
+  const action = String(args.action ?? '').trim().toLowerCase()
+  let browser: any = null
+  try {
+    browser = await connectToExistingChrome()
+    const context = browser.contexts()[0] || await browser.newContext()
+    const pages = context.pages()
+    if (action === 'list_tabs') {
+      if (pages.length === 0) return 'No browser tabs are open.'
+      const tabs = await Promise.all(pages.map(async (page: any, index: number) => ({
+        index,
+        title: await page.title().catch(() => ''),
+        url: page.url(),
+      })))
+      return `Open tabs (index starts at 0):\n${tabs.map((tab) => `${tab.index}. ${tab.title || '(untitled)'}\n   ${tab.url}`).join('\n')}`
+    }
+
+    if (action === 'open_url') {
+      const page = await context.newPage()
+      await page.goto(validateBrowserUrl(args.url), { waitUntil: 'domcontentloaded', timeout: 30000 })
+      return `Opened ${page.url()}${await page.title().then((title: string) => ` — ${title}`)}`
+    }
+    if (pages.length === 0) return 'No browser tab is open. Use open_url first.'
+
+    const requestedIndex = args.index === undefined ? pages.length - 1 : Number(args.index)
+    if (!Number.isInteger(requestedIndex) || requestedIndex < 0 || requestedIndex >= pages.length) {
+      return `Tab index must be between 0 and ${pages.length - 1}.`
+    }
+    const page = pages[requestedIndex]
+
+    switch (action) {
+      case 'navigate': {
+        await page.goto(validateBrowserUrl(args.url), { waitUntil: 'domcontentloaded', timeout: 30000 })
+        return `Navigated to ${page.url()}`
+      }
+      case 'back': {
+        await page.goBack({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => null)
+        return `Current page: ${page.url()}`
+      }
+      case 'forward': {
+        await page.goForward({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => null)
+        return `Current page: ${page.url()}`
+      }
+      case 'reload':
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 })
+        return `Reloaded ${page.url()}`
+      case 'close_tab': {
+        const closedUrl = page.url()
+        await page.close()
+        return `Closed browser tab: ${closedUrl}`
+      }
+      case 'read_page': {
+        const result = await page.evaluate(() => ({
+          title: document.title,
+          text: document.body?.innerText ?? '',
+        }))
+        const text = result.text.trim().slice(0, 8000)
+        return `Page: ${result.title || '(untitled)'}\nURL: ${page.url()}\n\n${text || '(No readable page text.)'}`
+      }
+      default:
+        return `Unknown browser action: ${action || '(empty)'}.`
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    console.error(`[browserControl] ${action || 'unknown action'} failed:`, error)
+    return `Browser action failed: ${message}`
+  } finally {
+    if (browser) await browser.close().catch((error: unknown) => {
+      console.error('[browserControl] Could not disconnect from Chrome:', error)
+    })
+  }
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -164,39 +299,47 @@ export const GOOGLE_SEARCH_TOOL = {
 
 export async function googleSearch(args: Record<string, any>): Promise<string> {
   const query = String(args?.query || '').trim()
+  if (!query) return 'No search query provided.'
   const count = Math.min(15, Math.max(1, Number(args?.count || 8)))
-  let browser: any = null
+  const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}&hl=en&gl=pk&num=${count + 5}`
   try {
-    browser = await connectToExistingChrome()
-    const context = browser.contexts()[0] || await browser.newContext()
-    const page = await context.newPage()
-    await page.goto(`https://www.google.com/search?q=${encodeURIComponent(query)}&hl=en&gl=pk&num=${count + 5}`, { waitUntil: 'domcontentloaded', timeout: 30000 })
-    try { await page.waitForSelector('#search, #rso, #main', { timeout: 10000 }) } catch { }
-    await page.waitForTimeout(2000)
+    await openUrlInChrome(searchUrl)
+    const html = await httpGet(searchUrl, 15000)
+    const results: Array<{ title: string; url: string }> = []
+    const headingPattern = /<h3\b[^>]*>([\s\S]*?)<\/h3>/gi
+    let heading: RegExpExecArray | null
+    while ((heading = headingPattern.exec(html)) !== null && results.length < count) {
+      const headingStart = heading.index
+      const anchorStart = html.lastIndexOf('<a', headingStart)
+      const anchorEnd = html.indexOf('</a>', headingPattern.lastIndex)
+      if (anchorStart < 0 || anchorEnd < 0) continue
+      const anchor = html.slice(anchorStart, anchorEnd)
+      const href = anchor.match(/\bhref\s*=\s*["']([^"']+)["']/i)?.[1]
+      const title = decodeHtmlEntities(heading[1].replace(/<[^>]*>/g, '')).trim()
+      if (!href || !title) continue
 
-    const results = await page.evaluate((max: number) => {
-      const items: any[] = []
-      document.querySelectorAll('#search h3, #rso h3, #main h3').forEach((h3: any) => {
-        if (items.length >= max) return
-        const title = h3.textContent?.trim() || ''
-        let url = h3.closest('a')?.href || ''
-        if (!url) {
-          let parent = h3.parentElement
-          for (let i = 0; i < 6 && parent; i++) {
-            const link = parent.querySelector('a[href^="http"]')
-            if (link && !link.href.includes('google.com/')) { url = link.href; break }
-            parent = parent.parentElement
-          }
-        }
-        if (!url || items.some((i) => i.url === url)) return
-        items.push({ title, url })
-      })
-      return items
-    }, count)
-    await page.close()
-    return `Results for "${query}":\n` + results.map((r, i) => `\n${i + 1}. ${r.title}\n   🔗 ${r.url}`).join('')
-  } catch (e: any) { return `Search failed: ${e.message}` }
-  finally { if (browser) try { await browser.close() } catch { } }
+      let url: string
+      try {
+        const parsed = new URL(decodeHtmlEntities(href), 'https://www.google.com')
+        url = parsed.pathname === '/url'
+          ? parsed.searchParams.get('q') || parsed.searchParams.get('url') || ''
+          : parsed.toString()
+      } catch {
+        continue
+      }
+      if (!/^https?:\/\//i.test(url) || /(^|\.)google\.com$/i.test(new URL(url).hostname)) continue
+      if (!results.some((result) => result.url === url)) results.push({ title, url })
+    }
+
+    if (results.length === 0) {
+      return `Opened Google search for "${query}" in Chrome, but could not read the results.`
+    }
+    return `Results for "${query}":\n` + results.map((result, index) => `\n${index + 1}. ${result.title}\n   ${result.url}`).join('')
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    console.error('[googleSearch] Search failed:', error)
+    return `Search failed: ${message}`
+  }
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -223,7 +366,7 @@ export async function imageSearch(args: Record<string, any>): Promise<string> {
     await page.goto(`https://www.bing.com/images/search?q=${encodeURIComponent(query)}`, { waitUntil: 'domcontentloaded', timeout: 30000 })
     await page.waitForTimeout(3000)
 
-    const images = await page.evaluate((max: number) => {
+    const images: Array<{ url: string }> = await page.evaluate((max: number) => {
       const items: Array<{ url: string }> = []
       const seen = new Set<string>()
       const anchors = Array.from(document.querySelectorAll('a.iusc')) as HTMLAnchorElement[]
@@ -248,7 +391,7 @@ export async function imageSearch(args: Record<string, any>): Promise<string> {
     if (shouldDownload) {
       const targetUrl = images[0].url
       const downloadsDir = path.join(process.env.USERPROFILE || '', 'Downloads')
-      let finalFilename = filename || `image_${Date.now()}.jpg`
+      let finalFilename = filename || `image_${nowMillis()}.jpg`
       if (!finalFilename.includes('.')) finalFilename += '.jpg'
 
       try {
@@ -268,7 +411,7 @@ export async function imageSearch(args: Record<string, any>): Promise<string> {
           fs.writeFileSync(savePath, Buffer.from(result.data, 'base64'))
           await page.close()
           emitDownloadProgress({
-            id: `img_${Date.now()}`,
+            id: `img_${nowMillis()}`,
             state: 'complete',
             received: 100,
             total: 100,
@@ -277,7 +420,7 @@ export async function imageSearch(args: Record<string, any>): Promise<string> {
             path: finalFilename,
             title: 'Image download',
             type: 'file',
-            timestamp: Date.now(),
+            timestamp: nowMillis(),
           })
           return `✅ Image download ho gayi!\n📁 Save ki gayi: ${savePath}\n📄 Naam: ${finalFilename}\n🔗 Source: ${targetUrl}`
         }
@@ -299,7 +442,7 @@ export async function imageSearch(args: Record<string, any>): Promise<string> {
 // ══════════════════════════════════════════════════════════════════════════
 export const YOUTUBE_SEARCH_TOOL = {
   name: 'youtube_search',
-  description: 'Searches YouTube. If playVideo is true, it will play the first video in browser. If download is true, it will download.',
+  description: "Opens ordinary YouTube searches in the user's existing Chrome profile. If playVideo is true, it will play the first result; if download is true, it will download.",
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -322,26 +465,42 @@ export async function youtubeSearch(args: Record<string, any>): Promise<string> 
   const isPlaylist = Boolean(args?.isPlaylist)
   const playVideo = Boolean(args?.playVideo) // ✅ Naya
 
+  if (!query) return 'No YouTube search query provided.'
+  if (!shouldDownload && !playVideo) {
+    const playlistFilter = isPlaylist ? '&sp=EgIQAw%3D%3D' : ''
+    const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}${playlistFilter}`
+    try {
+      await openUrlInChrome(searchUrl)
+      return `YouTube search for "${query}" opened in Chrome.\n${searchUrl}`
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      console.error('[youtubeSearch] Could not open search in Chrome:', error)
+      return `Could not open YouTube search in Chrome: ${message}`
+    }
+  }
+
   let browser: any = null
   try {
     browser = await connectToExistingChrome()
     const context = browser.contexts()[0] || await browser.newContext()
     const page = await context.newPage()
 
-    await page.goto(`https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`, { waitUntil: 'domcontentloaded', timeout: 30000 })
+    const playlistFilter = isPlaylist ? '&sp=EgIQAw%3D%3D' : ''
+    await page.goto(`https://www.youtube.com/results?search_query=${encodeURIComponent(query)}${playlistFilter}`, { waitUntil: 'domcontentloaded', timeout: 30000 })
     await page.waitForTimeout(3000)
 
-    const videos = await page.evaluate((max: number) => {
-      const items: any[] = []
-      const elements = document.querySelectorAll('ytd-video-renderer')
+    const videos: Array<{ title: string; url: string }> = await page.evaluate((max: number) => {
+      const items: Array<{ title: string; url: string }> = []
+      const playlist = new URLSearchParams(location.search).get('sp') === 'EgIQAw=='
+      const elements = document.querySelectorAll(playlist ? 'ytd-playlist-renderer' : 'ytd-video-renderer')
       for (const el of Array.from(elements)) {
         if (items.length >= max) break
-        const titleEl = el.querySelector('#video-title')
-        const linkEl = el.querySelector('a#thumbnail')
+        const titleEl = el.querySelector('#video-title, #title')
+        const linkEl = el.querySelector(playlist ? 'a#thumbnail[href*="/playlist?"]' : 'a#thumbnail')
         if (titleEl && linkEl) {
           const title = titleEl.textContent?.trim() || ''
           const href = (linkEl as HTMLAnchorElement).href || ''
-          if (title && href) items.push({ title, url: href })
+          if (title && href && !items.some((item) => item.url === href)) items.push({ title, url: href })
         }
       }
       return items
@@ -389,13 +548,17 @@ export async function youtubeSearch(args: Record<string, any>): Promise<string> 
       let targetUrl = videos[0].url
       const targetTitle = videos[0].title
       
-      if (targetUrl.includes('&')) targetUrl = targetUrl.split('&')[0]
-
       if (isPlaylist) {
+        const playlistUrl = new URL(targetUrl)
+        if (!playlistUrl.pathname.includes('/playlist') || !playlistUrl.searchParams.has('list')) {
+          return `YouTube did not return a playlist for "${query}". Try a more specific playlist name.`
+        }
+        targetUrl = `${playlistUrl.origin}${playlistUrl.pathname}?list=${encodeURIComponent(playlistUrl.searchParams.get('list') || '')}`
         const downloadResult = await downloadMedia({ url: targetUrl, audioOnly, isPlaylist: true })
         return `✅ Playlist download request queue mein add ho gayi hai.\n${downloadResult}`
       }
 
+      if (targetUrl.includes('&')) targetUrl = targetUrl.split('&')[0]
       const downloadResult = await downloadMedia({ url: targetUrl, audioOnly })
       return `✅ Video download shuru ho gayi: ${targetTitle}\n${downloadResult}\n\n(Ab tumhe koi aur tool call nahi karna.)`
     }
@@ -415,7 +578,15 @@ export async function youtubeSearch(args: Record<string, any>): Promise<string> 
 export const DOWNLOAD_MEDIA_TOOL = {
   name: 'download_media',
   description: 'Downloads video/audio from YouTube, Instagram, etc. using yt-dlp.',
-  parameters: { type: 'OBJECT', properties: { url: { type: 'STRING' } }, required: ['url'] },
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      url: { type: 'STRING' },
+      audioOnly: { type: 'BOOLEAN', description: 'Extract audio and save as MP3' },
+      isPlaylist: { type: 'BOOLEAN', description: 'Download the full playlist rather than one video' },
+    },
+    required: ['url'],
+  },
 }
 
 export async function downloadMedia(args: Record<string, any>): Promise<string> {
@@ -425,17 +596,17 @@ export async function downloadMedia(args: Record<string, any>): Promise<string> 
   
   if (!url) return 'No URL provided.'
 
-  const downloadId = `dl_${Date.now()}`
+  const downloadId = `dl_${nowMillis()}`
   
   // ✅ Queue mein add karein
-  downloadQueue.push({ id: downloadId, url, audioOnly, title: isPlaylist ? 'Playlist' : 'Video' })
+  downloadQueue.push({ id: downloadId, url, audioOnly, isPlaylist, title: isPlaylist ? 'Playlist' : 'Video' })
   processDownloadQueue()
   
   return `✅ Download request queue mein add ho gayi hai. File Downloads folder mein save hogi.`
 }
 
 // ✅ Internal function jo asal download karta hai
-async function executeDownload(downloadId: string, url: string, audioOnly: boolean, title: string): Promise<void> {
+async function executeDownload(downloadId: string, url: string, audioOnly: boolean, isPlaylist: boolean, title: string): Promise<void> {
   const downloadsDir = path.join(process.env.USERPROFILE || '', 'Downloads')
   const projectDir = process.cwd()
   const ytdlpPath = path.join(projectDir, 'yt-dlp.exe')
@@ -465,7 +636,8 @@ async function executeDownload(downloadId: string, url: string, audioOnly: boole
       // ✅ ZABARDAST FIX: Har file ka naam unique banayein
       output: path.join(downloadsDir, '%(title)s_[%(id)s]_%(epoch)s.%(ext)s'),
       format: format,
-      extraArgs: [
+      additionalOptions: [
+        ...(isPlaylist ? ['--yes-playlist'] : []),
         '--js-runtimes', `deno:${denoPath}`,
         '--extractor-args', 'youtube:player_client=tv,mweb,web',
         '--newline',
@@ -535,7 +707,7 @@ async function executeDownload(downloadId: string, url: string, audioOnly: boole
       path: fileName,
       title,
       type: audioOnly ? 'audio' : 'video',
-      timestamp: Date.now(),
+      timestamp: nowMillis(),
     })
 
   } catch (e: any) {
@@ -591,7 +763,7 @@ export async function downloadFile(args: Record<string, any>): Promise<string> {
       if (foundImg) finalImageUrl = foundImg
     }
 
-    const currentDownloadId = `file_${Date.now()}`
+    const currentDownloadId = `file_${nowMillis()}`
     downloadId = currentDownloadId
     const title = customFilename || 'File download'
     emitDownloadProgress({
@@ -639,9 +811,7 @@ export async function downloadFile(args: Record<string, any>): Promise<string> {
           if (done || !value) continue
           chunks.push(value)
           received += value.byteLength
-          await (window as Window & {
-            __jarvisReportDownloadProgress: (received: number, total: number) => Promise<void>
-          }).__jarvisReportDownloadProgress(received, total)
+          await window.__jarvisReportDownloadProgress?.(received, total)
         }
       } else {
         chunks.push(await res.blob())
@@ -656,7 +826,7 @@ export async function downloadFile(args: Record<string, any>): Promise<string> {
     
     if (result.ok && result.data) {
       const ext = result.type?.split('/')[1] || 'jpg'
-      const finalFilename = customFilename || `image_${Date.now()}.${ext}`
+      const finalFilename = customFilename || `image_${nowMillis()}.${ext}`
       const savePath = path.join(downloadsDir, finalFilename)
       fs.writeFileSync(savePath, Buffer.from(result.data, 'base64'))
       await page.close()
@@ -671,7 +841,7 @@ export async function downloadFile(args: Record<string, any>): Promise<string> {
         path: finalFilename,
         title: 'Image download',
         type: 'file',
-        timestamp: Date.now(),
+        timestamp: nowMillis(),
       })
 
       return `✅ File download ho gayi!\n📁 Save ki gayi: ${savePath}\n📄 Naam: ${finalFilename}`

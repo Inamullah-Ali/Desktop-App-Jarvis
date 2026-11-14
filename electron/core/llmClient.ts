@@ -28,7 +28,7 @@ export async function ensureLlmRunning(timeout = 15): Promise<boolean> {
 
   if (provider === 'openai') {
     try {
-      const res = await axios.get(`${url}/v1/models`, { timeout: 5000 })
+      const res = await axios.get(`${url}/v1/models`, { timeout: timeout * 1000 })
       const ok = res.status === 200
       console.log(ok
         ? `[LLM] OpenAI-compatible server reachable at ${url}`
@@ -43,7 +43,7 @@ export async function ensureLlmRunning(timeout = 15): Promise<boolean> {
   // Ollama
   const health = `${url}/api/tags`
   try {
-    const res = await axios.get(health, { timeout: 3000 })
+    const res = await axios.get(health, { timeout: timeout * 1000 })
     if (res.status === 200) return true
   } catch {
     // Not running — try to launch

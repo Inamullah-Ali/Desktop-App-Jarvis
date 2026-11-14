@@ -1,18 +1,147 @@
+import { nowMillis, toISOString } from '../../lib/date'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { randomBytes } from 'node:crypto'
 import { shell } from 'electron'
 import { pushUndo } from '../core/undo'
+import { createDocument, type DocumentFormat } from '../core/documentFiles'
 
+const execFileAsync = promisify(execFile)
 const HOME = os.homedir()
 const SAFE_ROOTS = [HOME]
+const EXTERNAL_DRIVE_QUERY = `
+$ErrorActionPreference = 'Stop'
+$drives = @(
+  foreach ($disk in Get-CimInstance Win32_DiskDrive | Where-Object {
+    $_.InterfaceType -eq 'USB' -or $_.PNPDeviceID -like 'USBSTOR*'
+  }) {
+    foreach ($partition in @(Get-CimAssociatedInstance -InputObject $disk -Association Win32_DiskDriveToDiskPartition -ErrorAction SilentlyContinue)) {
+      foreach ($logical in @(Get-CimAssociatedInstance -InputObject $partition -Association Win32_LogicalDiskToPartition -ErrorAction SilentlyContinue)) {
+        [pscustomobject]@{
+          root = [string]$logical.DeviceID + '\\'
+          volumeName = [string]$logical.VolumeName
+          size = [double]$logical.Size
+          freeSpace = [double]$logical.FreeSpace
+          deviceId = [string]$disk.PNPDeviceID
+        }
+      }
+    }
+  }
+)
+if ($drives.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($drives) -Compress }
+`
+
+interface ExternalDrive {
+  root: string
+  volumeName: string
+  size: number
+  freeSpace: number
+  deviceId: string
+}
+
+interface PendingConfirmation {
+  phrase: string
+  expiresAt: number
+}
+
+let externalDriveCache: ExternalDrive[] = []
+let externalDriveCacheAt = 0
+const pendingConfirmations = new Map<string, PendingConfirmation>()
+
+function getErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function isWithinPath(root: string, target: string): boolean {
+  const normalize = (value: string) => {
+    const resolved = path.resolve(value)
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+  }
+  const relative = path.relative(normalize(root), normalize(target))
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+}
+
+function pathEntryExists(target: string): boolean {
+  try {
+    fs.lstatSync(target)
+    return true
+  } catch (error) {
+    if (
+      typeof error === 'object'
+      && error !== null
+      && 'code' in error
+      && (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+    ) return false
+    throw error
+  }
+}
+
+async function runPowerShell(script: string, timeout = 15_000): Promise<string> {
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  const { stdout, stderr } = await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+    { encoding: 'utf8', timeout, windowsHide: true },
+  )
+  const output = stdout.trim()
+  if (!output && stderr.trim()) throw new Error(stderr.trim())
+  return output
+}
+
+async function refreshExternalDrives(force = false): Promise<ExternalDrive[]> {
+  if (process.platform !== 'win32') {
+    SAFE_ROOTS.splice(0, SAFE_ROOTS.length, HOME)
+    return []
+  }
+
+  if (!force && nowMillis() - externalDriveCacheAt < 5_000) return externalDriveCache
+
+  try {
+    const output = await runPowerShell(EXTERNAL_DRIVE_QUERY)
+    const parsed: unknown = JSON.parse(output || '[]')
+    const entries = Array.isArray(parsed) ? parsed : [parsed]
+    externalDriveCache = entries.filter((entry): entry is ExternalDrive =>
+      typeof entry === 'object'
+      && entry !== null
+      && typeof entry.root === 'string'
+      && /^[a-zA-Z]:\\$/.test(entry.root)
+      && typeof entry.volumeName === 'string'
+      && typeof entry.size === 'number'
+      && typeof entry.freeSpace === 'number'
+      && typeof entry.deviceId === 'string'
+      && entry.deviceId.length > 0
+      && fs.existsSync(entry.root),
+    )
+    externalDriveCacheAt = nowMillis()
+    SAFE_ROOTS.splice(0, SAFE_ROOTS.length, HOME, ...externalDriveCache.map((drive) => drive.root))
+    return externalDriveCache
+  } catch (error) {
+    externalDriveCache = []
+    externalDriveCacheAt = 0
+    SAFE_ROOTS.splice(0, SAFE_ROOTS.length, HOME)
+    throw error
+  }
+}
 
 function isSafePath(target: string): boolean {
   try {
     const resolved = path.resolve(target)
-    return SAFE_ROOTS.some(
-      (root) => resolved === root || resolved.startsWith(root + path.sep),
-    )
+    if (!SAFE_ROOTS.some((root) => isWithinPath(root, resolved))) return false
+
+    let existingAncestor = resolved
+    while (!pathEntryExists(existingAncestor)) {
+      const parent = path.dirname(existingAncestor)
+      if (parent === existingAncestor) return false
+      existingAncestor = parent
+    }
+    const realAncestor = fs.realpathSync.native(existingAncestor)
+    return SAFE_ROOTS.some((root) => {
+      const realRoot = fs.existsSync(root) ? fs.realpathSync.native(root) : path.resolve(root)
+      return isWithinPath(realRoot, realAncestor)
+    })
   } catch {
     return false
   }
@@ -57,7 +186,198 @@ function formatSize(bytes: number): string {
 function isProtectedDir(target: string): boolean {
   const shortcuts = getShortcuts()
   const resolved = path.resolve(target)
-  return Object.values(shortcuts).some((p) => path.resolve(p) === resolved)
+  return SAFE_ROOTS.some((root) => isWithinPath(root, resolved) && isWithinPath(resolved, root))
+    || Object.values(shortcuts).some((p) => path.resolve(p) === resolved)
+}
+
+function getConfirmation(
+  key: string,
+  label: string,
+  suppliedConfirmation: unknown,
+  userMessage: string,
+): { confirmed: true } | { confirmed: false; phrase: string } {
+  const pending = pendingConfirmations.get(key)
+  if (
+    pending
+    && pending.expiresAt > nowMillis()
+    && typeof suppliedConfirmation === 'string'
+    && suppliedConfirmation.trim().toUpperCase() === pending.phrase
+    && userMessage.trim().toUpperCase() === pending.phrase
+  ) {
+    pendingConfirmations.delete(key)
+    return { confirmed: true }
+  }
+
+  const phrase = `CONFIRM ${label} ${randomBytes(3).toString('hex').toUpperCase()}`
+  pendingConfirmations.set(key, { phrase, expiresAt: nowMillis() + 2 * 60_000 })
+  return { confirmed: false, phrase }
+}
+
+function formatExternalDrives(drives: ExternalDrive[]): string {
+  if (drives.length === 0) return 'Koi USB external drive detect nahi hui.'
+  return `Detected USB external drive(s):\n${drives.map((drive) =>
+    `- ${drive.root} ${drive.volumeName ? `(${drive.volumeName}) ` : ''}— ${formatSize(drive.size)} total, ${formatSize(drive.freeSpace)} free`,
+  ).join('\n')}`
+}
+
+function quotePowerShell(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`
+}
+
+function stagePath(destination: string): string {
+  return path.join(
+    path.dirname(destination),
+    `.${path.basename(destination)}.jarvis-${randomBytes(6).toString('hex')}.tmp`,
+  )
+}
+
+function copyPath(source: string, destination: string): void {
+  if (fs.existsSync(destination)) throw new Error(`Destination already exists: ${destination}`)
+  const stagedCopy = stagePath(destination)
+  try {
+    fs.cpSync(source, stagedCopy, { recursive: true, errorOnExist: true, force: false })
+    if (fs.existsSync(destination)) throw new Error(`Destination already exists: ${destination}`)
+    fs.renameSync(stagedCopy, destination)
+  } catch (error) {
+    if (fs.existsSync(stagedCopy)) fs.rmSync(stagedCopy, { recursive: true, force: true })
+    throw error
+  }
+}
+
+function movePath(source: string, destination: string): void {
+  if (fs.existsSync(destination)) throw new Error(`Destination already exists: ${destination}`)
+  const sourceRoot = path.parse(path.resolve(source)).root.toLowerCase()
+  const destinationRoot = path.parse(path.resolve(destination)).root.toLowerCase()
+  if (sourceRoot === destinationRoot) {
+    fs.renameSync(source, destination)
+    return
+  }
+
+  copyPath(source, destination)
+  try {
+    fs.rmSync(source, { recursive: true, force: false })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    throw new Error(`Copied to the destination, but the original could not be removed: ${message}`)
+  }
+}
+
+async function listTrash(): Promise<string> {
+  if (process.platform !== 'win32') return 'Recycle Bin listing is currently supported on Windows only.'
+  const output = await runPowerShell(`
+$ErrorActionPreference = 'Stop'
+$bin = (New-Object -ComObject Shell.Application).Namespace(10)
+$items = @(
+  foreach ($item in $bin.Items()) {
+    $deletedFrom = [string]$item.ExtendedProperty('System.Recycle.DeletedFrom')
+    if ($deletedFrom) {
+      [pscustomobject]@{
+        Name = [string]$item.Name
+        OriginalPath = Join-Path $deletedFrom ([string]$item.Name)
+        DeletedAt = [string]$item.ExtendedProperty('System.Recycle.DateDeleted')
+      }
+    }
+  }
+)
+if ($items.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($items | Select-Object -First 50) -Compress }
+`)
+  const parsed: unknown = JSON.parse(output || '[]')
+  const items = Array.isArray(parsed) ? parsed : [parsed]
+  if (items.length === 0) return 'Recycle Bin khaali hai.'
+  return `Recycle Bin items (maximum 50):\n${items.map((item, index) =>
+    `${index + 1}. ${String(item.Name)} — ${String(item.OriginalPath)}${item.DeletedAt ? ` — deleted ${String(item.DeletedAt)}` : ''}`,
+  ).join('\n')}`
+}
+
+async function restoreFromTrash(rawOriginalPath: string): Promise<string> {
+  if (process.platform !== 'win32') return 'Recycle Bin restore is currently supported on Windows only.'
+  if (!rawOriginalPath.trim()) return 'Restore ke liye list_trash se exact original_path chahiye.'
+  const originalPath = path.resolve(resolvePath(rawOriginalPath))
+  if (!isSafePath(originalPath)) return `Access denied: ${originalPath}`
+  const output = await runPowerShell(`
+$ErrorActionPreference = 'Stop'
+$target = [System.IO.Path]::GetFullPath(${quotePowerShell(originalPath)})
+$bin = (New-Object -ComObject Shell.Application).Namespace(10)
+$item = $bin.Items() | Where-Object {
+  $deletedFrom = [string]$_.ExtendedProperty('System.Recycle.DeletedFrom')
+  $itemPath = if ($deletedFrom) { Join-Path $deletedFrom ([string]$_.Name) } else { '' }
+  $itemPath -and [string]::Equals($itemPath, $target, [System.StringComparison]::OrdinalIgnoreCase)
+} | Select-Object -First 1
+if (-not $item) { 'NOT_FOUND'; exit 0 }
+if (Test-Path -LiteralPath $target) { 'DESTINATION_EXISTS'; exit 0 }
+$item.InvokeVerb('RESTORE')
+for ($attempt = 0; $attempt -lt 10; $attempt++) {
+  if (Test-Path -LiteralPath $target) { 'RESTORED'; exit 0 }
+  Start-Sleep -Milliseconds 100
+}
+'RESTORE_UNCONFIRMED'
+`)
+  if (output === 'NOT_FOUND') return `Recycle Bin mein yeh file nahi mili: ${originalPath}`
+  if (output === 'DESTINATION_EXISTS') return `Restore nahi ki: destination pehle se mojood hai: ${originalPath}`
+  if (output !== 'RESTORED') throw new Error(`Restore ki tasdeeq nahi ho saki: ${output || '(empty)'}`)
+  return `Recycle Bin se restore kar di: ${originalPath}`
+}
+
+async function emptyTrash(confirmation: unknown, userMessage: string): Promise<string> {
+  if (process.platform !== 'win32') return 'Recycle Bin empty karna abhi Windows par supported hai.'
+  const request = getConfirmation('empty-trash', 'EMPTY TRASH', confirmation, userMessage)
+  if (!request.confirmed) {
+    return `Recycle Bin ka sara content permanently delete hoga. Confirm karne ke liye agle message mein bilkul yeh phrase bhejein: ${request.phrase}`
+  }
+
+  const output = await runPowerShell(`
+$ErrorActionPreference = 'Stop'
+Clear-RecycleBin -Force -ErrorAction Stop
+'EMPTY'
+`, 60_000)
+  if (output.split(/\r?\n/).pop() !== 'EMPTY') throw new Error(`Unexpected empty-trash result: ${output || '(empty)'}`)
+  return 'Recycle Bin empty kar di gayi.'
+}
+
+async function formatExternalDrive(
+  rawPath: string,
+  filesystem: string,
+  confirmation: unknown,
+  userMessage: string,
+): Promise<string> {
+  if (process.platform !== 'win32') return 'USB formatting is currently supported on Windows only.'
+  if (!['exfat', 'ntfs', 'fat32'].includes(filesystem.toLowerCase())) {
+    return 'Filesystem exFAT, NTFS, ya FAT32 hona chahiye.'
+  }
+
+  const drives = await refreshExternalDrives(true)
+  const driveRoot = path.resolve(resolvePath(rawPath))
+  const drive = drives.find((candidate) => isWithinPath(candidate.root, driveRoot) && isWithinPath(driveRoot, candidate.root))
+  if (!drive) return `Yeh path detected USB drive ka root nahi hai: ${driveRoot}`
+
+  const normalizedFilesystem = filesystem.toLowerCase() === 'exfat'
+    ? 'exFAT'
+    : filesystem.toUpperCase()
+  const driveLetter = drive.root[0].toUpperCase()
+  const key = `format:${drive.root}:${normalizedFilesystem}`
+  const label = `FORMAT ${driveLetter}: ${normalizedFilesystem}`
+  const request = getConfirmation(key, label, confirmation, userMessage)
+  if (!request.confirmed) {
+    return `WARNING: ${drive.root} (${drive.volumeName || 'USB drive'}, ${formatSize(drive.size)}) ka tamam data permanently erase hoga. Filesystem: ${normalizedFilesystem}. Agle message mein bilkul yeh phrase bhejein: ${request.phrase}`
+  }
+
+  const currentDrives = await refreshExternalDrives(true)
+  const currentDrive = currentDrives.find((candidate) =>
+    candidate.root.toLowerCase() === drive.root.toLowerCase()
+    && candidate.deviceId === drive.deviceId
+    && candidate.size === drive.size,
+  )
+  if (!currentDrive) throw new Error('USB drive identity changed after confirmation; formatting cancelled.')
+
+  const output = await runPowerShell(`
+$ErrorActionPreference = 'Stop'
+Format-Volume -DriveLetter ${driveLetter} -FileSystem ${quotePowerShell(normalizedFilesystem)} -Force -Confirm:$false | Out-Null
+'FORMATTED'
+`, 120_000)
+  if (output.split(/\r?\n/).pop() !== 'FORMATTED') throw new Error(`Unexpected format result: ${output || '(empty)'}`)
+  externalDriveCacheAt = 0
+  await refreshExternalDrives(true)
+  return `USB drive ${drive.root} format ho gayi (${normalizedFilesystem}).`
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -82,7 +402,13 @@ export const OPEN_FILE_TOOL = {
   },
 }
 
-export async function openFile(args: Record<string, any>): Promise<string> {
+export async function openFile(args: Record<string, unknown>): Promise<string> {
+  try {
+    await refreshExternalDrives()
+  } catch (error) {
+    console.error('[openFile] Could not detect external USB drives:', error)
+  }
+
   const filePath = String(args?.path || '').trim()
   if (!filePath) return 'File path nahi diya.'
 
@@ -113,8 +439,8 @@ export async function openFile(args: Record<string, any>): Promise<string> {
     if (error) return `File open nahi ho saki: ${error}`
     console.log(`[openFile] ✅ Opened: ${resolved}`)
     return `✅ File open kar di: ${path.basename(resolved)}`
-  } catch (e: any) {
-    return `File open failed: ${e?.message || String(e)}`
+  } catch (error: unknown) {
+    return `File open failed: ${getErrorMessage(error)}`
   }
 }
 
@@ -126,9 +452,13 @@ export const FILE_CONTROLLER_TOOL = {
   description:
     'Manages files and folders on this computer. Use this when the user asks ' +
     'to list, read, write, create, delete, move, copy, rename, or find files. ' +
+    'It can also list connected USB drives and Recycle Bin items, restore an item, ' +
+    'empty the Recycle Bin, or format a USB drive after a separate exact confirmation. ' +
+    'It can create PDF, Word (.docx), and Excel (.xlsx) documents from supplied content. ' +
     'For OPENING files, use the open_file tool instead. ' +
-    'Shortcuts available: desktop, downloads, documents, pictures, music, ' +
-    'videos, home.',
+    'Shortcuts available: desktop, downloads, documents, pictures, music, videos, home. ' +
+    'For actions list_external_drives, list_trash, restore_trash, empty_trash, ' +
+    'and format_external_drive, provide original_path/filesystem/confirmation as required.',
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -136,22 +466,49 @@ export const FILE_CONTROLLER_TOOL = {
         type: 'STRING',
         description:
           'list | read | write | create_file | create_folder | delete | ' +
-          'move | copy | rename | find | info | disk_usage',
+          'move | copy | rename | find | info | disk_usage | list_external_drives | ' +
+          'list_trash | restore_trash | empty_trash | format_external_drive | create_document',
       },
       path: { type: 'STRING', description: "Path or shortcut: 'desktop', 'downloads', 'documents', 'home'" },
       name: { type: 'STRING', description: 'File or folder name' },
       destination: { type: 'STRING', description: 'Destination path for move/copy' },
       new_name: { type: 'STRING', description: 'New name for rename' },
-      content: { type: 'STRING', description: 'Content for write/create_file' },
+      content: {
+        type: 'STRING',
+        description: 'Text content for PDF/Word; for Excel use JSON rows such as [["Name","Amount"],["Tea",20]] or CSV/TSV.',
+      },
+      format: { type: 'STRING', description: 'Document format for create_document: pdf, word, or excel' },
       extension: { type: 'STRING', description: 'File extension for find (e.g. .pdf)' },
       count: { type: 'NUMBER', description: 'Number of results' },
+      original_path: { type: 'STRING', description: 'Exact original path shown by list_trash when restoring' },
+      filesystem: { type: 'STRING', description: 'Filesystem for USB formatting: exFAT, NTFS, or FAT32' },
+      confirmation: { type: 'STRING', description: 'Exact confirmation phrase returned by the tool; user must send it in a separate message' },
     },
     required: ['action'],
   },
 }
 
+export const CREATE_DOCUMENT_TOOL = {
+  name: 'create_document',
+  description:
+    'Creates a real PDF, Word .docx, or Excel .xlsx document in the requested folder. ' +
+    'This creates the file, not plain text with an office extension, and refuses to overwrite an existing file. ' +
+    'For Excel, provide rows as JSON arrays or CSV/TSV.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      format: { type: 'STRING', description: 'pdf, word, or excel' },
+      name: { type: 'STRING', description: 'Filename, with or without the matching extension' },
+      path: { type: 'STRING', description: 'Folder shortcut such as documents or downloads, or an allowed absolute path' },
+      content: { type: 'STRING', description: 'Document text, or tabular JSON rows/CSV/TSV for Excel' },
+    },
+    required: ['format', 'name', 'content'],
+  },
+}
+
 export async function fileController(
-  args: Record<string, any>,
+  args: Record<string, unknown>,
+  userMessage = '',
 ): Promise<string> {
   const action = String(args?.action || '').toLowerCase().trim()
   const rawPath = String(args?.path || 'desktop')
@@ -159,16 +516,27 @@ export async function fileController(
   const destination = String(args?.destination || '')
   const newName = String(args?.new_name || '')
   const content = String(args?.content || '')
+  const format = String(args?.format || '').toLowerCase().trim()
   const extension = String(args?.extension || '')
-  const count = Math.min(50, Number(args?.count || 10))
+  const requestedCount = Number(args?.count || 10)
+  const count = Number.isFinite(requestedCount) ? Math.min(50, Math.max(1, requestedCount)) : 10
 
   try {
+    let driveDetectionError: string | null = null
+    try {
+      await refreshExternalDrives()
+    } catch (error) {
+      driveDetectionError = error instanceof Error ? error.message : String(error)
+      console.error('[fileController] Could not detect external USB drives:', error)
+    }
+
     switch (action) {
       case 'list': return listFiles(rawPath)
       case 'read': return readFile(rawPath, name)
       case 'write': return writeFile(rawPath, name, content)
-      case 'create_file': return createFile(rawPath, name, content)
+      case 'create_file': return await createFileOrDocument(rawPath, name, content, format)
       case 'create_folder': return createFolder(rawPath, name)
+      case 'create_document': return await createDocumentFile(rawPath, name, format, content)
       case 'delete': return await deleteFile(rawPath, name)
       case 'move': return moveFile(rawPath, name, destination)
       case 'copy': return copyFile(rawPath, name, destination)
@@ -176,10 +544,84 @@ export async function fileController(
       case 'find': return findFiles(rawPath, name, extension, count)
       case 'info': return getFileInfo(rawPath, name)
       case 'disk_usage': return getDiskUsage(rawPath)
+      case 'list_external_drives': {
+        if (driveDetectionError) return `Could not detect external USB drives: ${driveDetectionError}`
+        return formatExternalDrives(await refreshExternalDrives(true))
+      }
+      case 'list_trash': return await listTrash()
+      case 'restore_trash': return await restoreFromTrash(String(args?.original_path || ''))
+      case 'empty_trash': return await emptyTrash(args?.confirmation, userMessage)
+      case 'format_external_drive': return await formatExternalDrive(
+        rawPath,
+        String(args?.filesystem || 'exFAT'),
+        args?.confirmation,
+        userMessage,
+      )
       default: return `Unknown action: '${action}'`
     }
-  } catch (e: any) {
-    return `File controller error (${action}): ${e?.message || String(e)}`
+  } catch (error: unknown) {
+    return `File controller error (${action}): ${getErrorMessage(error)}`
+  }
+}
+
+async function createFileOrDocument(
+  rawPath: string,
+  name: string,
+  content: string,
+  requestedFormat: string,
+): Promise<string> {
+  const formatByExtension: Record<string, DocumentFormat> = {
+    '.pdf': 'pdf',
+    '.docx': 'word',
+    '.xlsx': 'excel',
+  }
+  const inferredFormat = formatByExtension[path.extname(name).toLowerCase()]
+  const format = requestedFormat || inferredFormat || ''
+  if (format && (format === 'pdf' || format === 'word' || format === 'excel')) {
+    return createDocumentFile(rawPath, name, format, content)
+  }
+  if (inferredFormat) return createDocumentFile(rawPath, name, inferredFormat, content)
+  if (/\.(doc|xls)$/i.test(name)) {
+    return 'Legacy .doc/.xls files are not supported. Use Word (.docx) or Excel (.xlsx).'
+  }
+  return createFile(rawPath, name, content)
+}
+
+async function createDocumentFile(
+  rawPath: string,
+  name: string,
+  requestedFormat: string,
+  content: string,
+): Promise<string> {
+  const formatExtensions: Record<DocumentFormat, string> = {
+    pdf: '.pdf',
+    word: '.docx',
+    excel: '.xlsx',
+  }
+  if (requestedFormat !== 'pdf' && requestedFormat !== 'word' && requestedFormat !== 'excel') {
+    return 'Choose a document format: pdf, word, or excel.'
+  }
+  if (!name.trim()) return 'Provide a filename for the document.'
+
+  const format = requestedFormat as DocumentFormat
+  const base = resolvePath(rawPath)
+  const extension = formatExtensions[format]
+  const targetName = path.extname(name) ? name : `${name}${extension}`
+  if (path.extname(targetName).toLowerCase() !== extension) {
+    return `The ${format} format requires a ${extension} filename.`
+  }
+
+  const target = path.resolve(base, targetName)
+  if (!isSafePath(target)) return `Access denied: ${target}`
+  if (pathEntryExists(target)) return `A file already exists at ${target}; choose a different name to avoid overwriting it.`
+
+  try {
+    await fs.promises.mkdir(path.dirname(target), { recursive: true })
+    await createDocument(target, format, content)
+    return `Created ${format.toUpperCase()} document: ${target}`
+  } catch (error) {
+    console.error(`[fileController] Could not create ${format} document:`, error)
+    return `Could not create document: ${getErrorMessage(error)}`
   }
 }
 
@@ -215,7 +657,7 @@ function readFile(rawPath: string, name: string): string {
     const MAX = 4000
     if (content.length > MAX) content = content.slice(0, MAX) + `\n\n[Truncated — ${content.length} total chars]`
     return content
-  } catch (e: any) { return `Could not read file: ${e?.message || String(e)}` }
+  } catch (error: unknown) { return `Could not read file: ${getErrorMessage(error)}` }
 }
 
 function writeFile(rawPath: string, name: string, content: string): string {
@@ -226,7 +668,7 @@ function writeFile(rawPath: string, name: string, content: string): string {
     fs.mkdirSync(path.dirname(target), { recursive: true })
     fs.writeFileSync(target, content, 'utf-8')
     return `Written to: ${path.basename(target)}`
-  } catch (e: any) { return `Could not write file: ${e?.message || String(e)}` }
+  } catch (error: unknown) { return `Could not write file: ${getErrorMessage(error)}` }
 }
 
 function createFile(rawPath: string, name: string, content: string): string {
@@ -249,8 +691,8 @@ function createFile(rawPath: string, name: string, content: string): string {
         return `Already gone.`
       })
     }
-    return `File created: ${path.basename(target)}`
-  } catch (e: any) { return `Could not create file: ${e?.message || String(e)}` }
+    return `File created: ${target}`
+  } catch (error: unknown) { return `Could not create file: ${getErrorMessage(error)}` }
 }
 
 function createFolder(rawPath: string, name: string): string {
@@ -269,8 +711,8 @@ function createFolder(rawPath: string, name: string): string {
         return `Removed folder.`
       })
     }
-    return `Folder created: ${path.basename(target)}`
-  } catch (e: any) { return `Could not create folder: ${e?.message || String(e)}` }
+    return `Folder created: ${target}`
+  } catch (error: unknown) { return `Could not create folder: ${getErrorMessage(error)}` }
 }
 
 async function deleteFile(rawPath: string, name: string): Promise<string> {
@@ -281,9 +723,9 @@ async function deleteFile(rawPath: string, name: string): Promise<string> {
   if (isProtectedDir(target)) return `Protected directory.`
   try {
     await shell.trashItem(target)
-    pushUndo(`delete "${path.basename(target)}"`, () => `Restore manually from Recycle Bin.`)
+    pushUndo(`delete "${path.basename(target)}"`, () => restoreFromTrash(target))
     return `Moved to Trash: ${path.basename(target)}`
-  } catch (e: any) { return `Could not delete: ${e?.message || String(e)}` }
+  } catch (error: unknown) { return `Could not delete: ${getErrorMessage(error)}` }
 }
 
 function moveFile(rawPath: string, name: string, destination: string): string {
@@ -292,22 +734,26 @@ function moveFile(rawPath: string, name: string, destination: string): string {
   if (!fs.existsSync(src)) return `Source not found.`
   if (!destination) return 'No destination.'
   if (!isSafePath(src)) return `Access denied (source).`
+  if (isProtectedDir(src)) return 'Protected directory.'
   let dst = resolvePath(destination)
   if (!isSafePath(dst)) return `Access denied (destination).`
   if (fs.existsSync(dst) && fs.statSync(dst).isDirectory()) dst = path.join(dst, path.basename(src))
+  if (fs.statSync(src).isDirectory() && isWithinPath(src, dst)) {
+    return 'A folder cannot be moved into itself or one of its subfolders.'
+  }
   try {
     fs.mkdirSync(path.dirname(dst), { recursive: true })
     const originalSrc = src
     const finalDst = dst
-    fs.renameSync(src, dst)
+    movePath(src, dst)
     pushUndo(`move "${path.basename(src)}"`, () => {
       if (!fs.existsSync(finalDst)) return `No longer there.`
       fs.mkdirSync(path.dirname(originalSrc), { recursive: true })
-      fs.renameSync(finalDst, originalSrc)
+      movePath(finalDst, originalSrc)
       return `Moved back.`
     })
     return `Moved: ${path.basename(src)} → ${path.dirname(dst)}`
-  } catch (e: any) { return `Could not move: ${e?.message || String(e)}` }
+  } catch (error: unknown) { return `Could not move: ${getErrorMessage(error)}` }
 }
 
 function copyFile(rawPath: string, name: string, destination: string): string {
@@ -316,12 +762,16 @@ function copyFile(rawPath: string, name: string, destination: string): string {
   if (!fs.existsSync(src)) return `Source not found.`
   if (!destination) return 'No destination.'
   if (!isSafePath(src)) return `Access denied (source).`
+  if (isProtectedDir(src)) return 'Protected directory.'
   let dst = resolvePath(destination)
   if (!isSafePath(dst)) return `Access denied (destination).`
   if (fs.existsSync(dst) && fs.statSync(dst).isDirectory()) dst = path.join(dst, path.basename(src))
+  if (fs.statSync(src).isDirectory() && isWithinPath(src, dst)) {
+    return 'A folder cannot be copied into itself or one of its subfolders.'
+  }
   try {
     fs.mkdirSync(path.dirname(dst), { recursive: true })
-    fs.cpSync(src, dst, { recursive: true })
+    copyPath(src, dst)
     const copyTarget = dst
     pushUndo(`copy "${path.basename(src)}"`, () => {
       if (!fs.existsSync(copyTarget)) return `Already gone.`
@@ -330,7 +780,7 @@ function copyFile(rawPath: string, name: string, destination: string): string {
       return `Removed copy.`
     })
     return `Copied: ${path.basename(src)} → ${path.dirname(dst)}`
-  } catch (e: any) { return `Could not copy: ${e?.message || String(e)}` }
+  } catch (error: unknown) { return `Could not copy: ${getErrorMessage(error)}` }
 }
 
 function renameFile(rawPath: string, name: string, newName: string): string {
@@ -338,8 +788,10 @@ function renameFile(rawPath: string, name: string, newName: string): string {
   const target = name ? path.join(base, name) : base
   if (!isSafePath(target)) return `Access denied.`
   if (!fs.existsSync(target)) return `Not found.`
+  if (isProtectedDir(target)) return 'Protected directory.'
   if (!newName) return 'No new name.'
   const newPath = path.join(path.dirname(target), newName)
+  if (!isSafePath(newPath)) return `Access denied.`
   if (fs.existsSync(newPath)) return `A file named '${newName}' already exists.`
   try {
     const oldPath = target
@@ -352,7 +804,7 @@ function renameFile(rawPath: string, name: string, newName: string): string {
       return `Renamed back.`
     })
     return `Renamed: ${oldName} → ${newName}`
-  } catch (e: any) { return `Could not rename: ${e?.message || String(e)}` }
+  } catch (error: unknown) { return `Could not rename: ${getErrorMessage(error)}` }
 }
 
 function findFiles(rawPath: string, name: string, extension: string, maxResults: number): string {
@@ -369,14 +821,17 @@ function findFiles(rawPath: string, name: string, extension: string, maxResults:
     try {
       for (const entry of fs.readdirSync(dir)) {
         const full = path.join(dir, entry)
-        const stat = fs.statSync(full)
+        const stat = fs.lstatSync(full)
+        if (stat.isSymbolicLink()) continue
         if (stat.isDirectory()) { queue.push(full); continue }
         if (extension && path.extname(entry).toLowerCase() !== extension.toLowerCase()) continue
         if (name && !entry.toLowerCase().includes(name.toLowerCase())) continue
         results.push(`📄 ${entry} (${formatSize(stat.size)}) — ${dir}`)
         if (results.length >= maxResults) break
       }
-    } catch {}
+    } catch (error) {
+      console.warn(`[fileController] Could not search directory ${dir}:`, error)
+    }
   }
   if (results.length === 0) return `No files found.`
   return `Found ${results.length} file(s):\n${results.join('\n')}`
@@ -393,8 +848,8 @@ function getFileInfo(rawPath: string, name: string): string {
     Type: stat.isDirectory() ? 'Folder' : 'File',
     Size: formatSize(stat.size),
     Location: path.dirname(target),
-    Created: stat.birthtime.toISOString(),
-    Modified: stat.mtime.toISOString(),
+    Created: toISOString(stat.birthtime),
+    Modified: toISOString(stat.mtime),
     Extension: path.extname(target) || '—',
   }
   return Object.entries(info).map(([k, v]) => `  ${k}: ${v}`).join('\n')
@@ -404,12 +859,11 @@ function getDiskUsage(rawPath: string): string {
   const target = resolvePath(rawPath)
   if (!isSafePath(target)) return `Access denied.`
   try {
-    const stat = (fs as any).statfsSync?.(target)
-    if (!stat) return 'Disk usage not supported.'
+    const stat = fs.statfsSync(target)
     const total = stat.bsize * stat.blocks
     const free = stat.bsize * stat.bavail
     const used = total - free
     const pct = ((used / total) * 100).toFixed(1)
     return `Disk usage:\n  Total : ${formatSize(total)}\n  Used  : ${formatSize(used)} (${pct}%)\n  Free  : ${formatSize(free)}`
-  } catch (e: any) { return `Could not get disk usage: ${e?.message || String(e)}` }
+  } catch (error: unknown) { return `Could not get disk usage: ${getErrorMessage(error)}` }
 }

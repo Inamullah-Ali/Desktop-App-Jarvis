@@ -41,3 +41,9 @@ ffmpeg.exe
 deno.exe
 cloudflared-windows-amd64.exe
 config/api_keys.json
+
+# Setup & Downloaded Binaries
+bin/
+downloads/
+config/setup_done.json
+setup_done.json

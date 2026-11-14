@@ -1,8 +1,6 @@
-import { useState, useEffect, useRef } from 'react'
+import { formatDateTime, nowMillis } from '../../lib/date'
+import { useState, useEffect, useRef, useCallback } from 'react'
 import './ChatPanel.css'
-import { QRCodeSVG } from 'qrcode.react'
-import { doc, setDoc } from 'firebase/firestore'
-import { auth, db } from '../../electron/core/firebase'
 
 interface ChatMessage {
   role: 'user' | 'assistant'
@@ -27,6 +25,34 @@ interface DownloadProgress {
   timestamp?: number
 }
 
+interface DesktopTaskProgress {
+  taskId: string
+  status: 'started' | 'running' | 'step' | 'restored'
+  toolName?: string
+  message: string
+}
+
+type VisionSource = 'screen' | 'camera'
+const MAX_VISION_FRAME_BASE64_LENGTH = 1_000_000
+
+function encodeVisionFrame(video: HTMLVideoElement): string {
+  if (!video.videoWidth || !video.videoHeight) throw new Error('No video frame is available yet.')
+
+  const canvas = document.createElement('canvas')
+  const scale = Math.min(1, 1280 / video.videoWidth, 720 / video.videoHeight)
+  canvas.width = Math.max(1, Math.round(video.videoWidth * scale))
+  canvas.height = Math.max(1, Math.round(video.videoHeight * scale))
+  const context = canvas.getContext('2d')
+  if (!context) throw new Error('Could not prepare a frame for vision.')
+
+  context.drawImage(video, 0, 0, canvas.width, canvas.height)
+  const imageData = canvas.toDataURL('image/jpeg', 0.6).slice('data:image/jpeg;base64,'.length)
+  if (!imageData || imageData.length > MAX_VISION_FRAME_BASE64_LENGTH) {
+    throw new Error('The captured frame is too large to send safely.')
+  }
+  return imageData
+}
+
 // ══════════════════════════════════════════════════════════════════════════
 // ✅ HELPERS
 // ══════════════════════════════════════════════════════════════════════════
@@ -42,16 +68,16 @@ function isGoogleRedirect(url: string): boolean {
 }
 
 function renderContent(content: string) {
-  const urlRegex = /(https?:\/\/[^\s\)\]]+)/g
+  const urlRegex = /(https?:\/\/[^\s)\]]+)/g
   const parts: (string | { url: string; text?: string })[] = []
   let lastIndex = 0
   let match: RegExpExecArray | null
 
-  const markdownLinkRegex = /\[([^\]]+)\]\((https?:\/\/[^\)]+)\)/g
+  const markdownLinkRegex = /\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g
 
   if (markdownLinkRegex.test(content)) {
     let mdMatch: RegExpExecArray | null
-    const mdRegex = /\[([^\]]+)\]\((https?:\/\/[^\)]+)\)/g
+    const mdRegex = /\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g
     let mdLastIndex = 0
     while ((mdMatch = mdRegex.exec(content)) !== null) {
       if (mdMatch.index > mdLastIndex) {
@@ -144,8 +170,26 @@ export default function ChatPanel() {
   const [assistantName, setAssistantName] = useState('JARVIS')
   const [userName, setUserName] = useState('')
   const [lastTools, setLastTools] = useState<string[]>([])
+  const [desktopTaskProgress, setDesktopTaskProgress] = useState<DesktopTaskProgress[]>([])
   const [ttsEnabled, setTtsEnabled] = useState(false)
   const [speaking, setSpeaking] = useState(false)
+  const [voiceChatStatus, setVoiceChatStatus] = useState<'idle' | 'connecting' | 'listening' | 'speaking' | 'fallback'>('idle')
+  const [voiceChatError, setVoiceChatError] = useState('')
+  const [visionSource, setVisionSource] = useState<VisionSource | null>(null)
+  const [visionStream, setVisionStream] = useState<MediaStream | null>(null)
+  const [screenPreviewImage, setScreenPreviewImage] = useState<string | null>(null)
+  const [visionRequestSource, setVisionRequestSource] = useState<VisionSource | null>(null)
+  const [screenVisionAllowed, setScreenVisionAllowed] = useState(false)
+  const [cameraVisionAllowed, setCameraVisionAllowed] = useState(false)
+  const [aiVisionRequests, setAiVisionRequests] = useState<Array<{ requestId: string; source: VisionSource }>>([])
+  const [lastAiVisionCapture, setLastAiVisionCapture] = useState<{
+    source: VisionSource
+    data: string
+    frameCount: number
+  } | null>(null)
+  const [visionError, setVisionError] = useState('')
+  const [chatVisionImage, setChatVisionImage] = useState<{ source: VisionSource; data: string } | null>(null)
+  const [snapshotRequestSource, setSnapshotRequestSource] = useState<VisionSource | null>(null)
   
   const [downloadHistory, setDownloadHistory] = useState<DownloadProgress[]>([])
   const [activeDownloads, setActiveDownloads] = useState<DownloadProgress[]>([])
@@ -153,18 +197,408 @@ export default function ChatPanel() {
   // ✅ History Modal State
   const [showHistory, setShowHistory] = useState(false)
 
-  // ✅ Pairing (QR Code) State
-  const [showQR, setShowQR] = useState(false)
-  const [pairingCode, setPairingCode] = useState('')
-
   const bottomRef = useRef<HTMLDivElement>(null)
   const voicesRef = useRef<SpeechSynthesisVoice[]>([])
   const pendingDisplayAcknowledgment = useRef<{ id: string; message: ChatMessage } | null>(null)
   const lastAcknowledgment = useRef<ChatMessage | null>(null)
+  const voiceStreamRef = useRef<MediaStream | null>(null)
+  const voiceContextRef = useRef<AudioContext | null>(null)
+  const voiceProcessorRef = useRef<ScriptProcessorNode | null>(null)
+  const voiceSourcesRef = useRef(new Set<AudioBufferSourceNode>())
+  const nextPlaybackTimeRef = useRef(0)
+  const voiceStartingRef = useRef(false)
+  const voiceChatStatusRef = useRef(voiceChatStatus)
+  voiceChatStatusRef.current = voiceChatStatus
+  const screenVisionAllowedRef = useRef(screenVisionAllowed)
+  screenVisionAllowedRef.current = screenVisionAllowed
+  const cameraVisionAllowedRef = useRef(cameraVisionAllowed)
+  cameraVisionAllowedRef.current = cameraVisionAllowed
+  const visionStreamRef = useRef<MediaStream | null>(null)
+  const visionRequestSourceRef = useRef<VisionSource | null>(null)
+  const visionRequestGenerationRef = useRef(0)
+  const snapshotRequestSourceRef = useRef<VisionSource | null>(null)
+  const snapshotRequestGenerationRef = useRef(0)
+  const visionPreviewRef = useRef<HTMLVideoElement>(null)
+  const visionFrameSendingRef = useRef(false)
+  const screenFrameSendingRef = useRef(false)
+  const screenCaptureActiveRef = useRef(false)
+
+  useEffect(() => window.jarvis.onDesktopTaskProgress((progress) => {
+    setDesktopTaskProgress((current) =>
+      progress.status === 'started' ? [progress] : [...current, progress],
+    )
+  }), [])
+
+  const stopVisionCapture = useCallback(() => {
+    visionRequestGenerationRef.current += 1
+    visionRequestSourceRef.current = null
+    if (screenCaptureActiveRef.current) {
+      screenCaptureActiveRef.current = false
+      void window.jarvis.stopScreenCapture().catch((error: unknown) => {
+        console.error('[Screen capture] Could not stop screen capture:', error)
+      })
+    }
+    const stream = visionStreamRef.current
+    visionStreamRef.current = null
+    stream?.getTracks().forEach((track) => track.stop())
+    setVisionStream(null)
+    setScreenPreviewImage(null)
+    setVisionSource(null)
+    setVisionRequestSource(null)
+  }, [])
+
+  const stopVoiceMicrophone = useCallback(() => {
+    voiceProcessorRef.current?.disconnect()
+    voiceProcessorRef.current = null
+    voiceStreamRef.current?.getTracks().forEach((track) => track.stop())
+    voiceStreamRef.current = null
+  }, [])
+
+  const stopVoicePlayback = useCallback(() => {
+    voiceSourcesRef.current.forEach((source) => source.stop())
+    voiceSourcesRef.current.clear()
+    nextPlaybackTimeRef.current = voiceContextRef.current?.currentTime || 0
+  }, [])
+
+  const captureGeminiVisionRequest = useCallback(async (
+    request: { requestId: string; source: VisionSource },
+  ) => {
+    const { requestId, source } = request
+    const permissionEnabled = source === 'screen' ? screenVisionAllowedRef.current : cameraVisionAllowedRef.current
+    if (!permissionEnabled) {
+      try {
+        await window.jarvis.resolveVisionRequest(requestId, source, undefined, `${source} access is turned off.`)
+      } catch (error) {
+        console.error('[Vision] Could not reject a disabled vision request:', error)
+      }
+      return
+    }
+
+    setAiVisionRequests((current) => [...current, request])
+    let stream: MediaStream | null = null
+    let video: HTMLVideoElement | null = null
+    try {
+      if (voiceChatStatusRef.current !== 'listening' && voiceChatStatusRef.current !== 'speaking') {
+        throw new Error('Live Chat is not active.')
+      }
+
+      if (source === 'camera' && visionStreamRef.current && visionPreviewRef.current && visionPreviewRef.current.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+        video = visionPreviewRef.current
+      } else if (source === 'camera') {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { frameRate: { ideal: 5, max: 10 }, width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false,
+        })
+        if (!cameraVisionAllowedRef.current) throw new Error('Camera access was turned off.')
+
+        const cameraVideo = document.createElement('video')
+        video = cameraVideo
+        cameraVideo.muted = true
+        cameraVideo.playsInline = true
+        cameraVideo.srcObject = stream
+        const frameReady = cameraVideo.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+          ? Promise.resolve()
+          : new Promise<void>((resolve, reject) => {
+              const timeout = window.setTimeout(() => reject(new Error('Timed out waiting for a camera frame.')), 10_000)
+              cameraVideo.addEventListener('loadeddata', () => {
+                window.clearTimeout(timeout)
+                resolve()
+              }, { once: true })
+              cameraVideo.addEventListener('error', () => {
+                window.clearTimeout(timeout)
+                reject(new Error('Could not read a frame from the camera.'))
+              }, { once: true })
+            })
+        await cameraVideo.play()
+        await frameReady
+      }
+
+      const frames: string[] = []
+      for (let index = 0; index < 3; index++) {
+        if (index > 0) await new Promise((resolve) => window.setTimeout(resolve, 1000))
+        const stillAllowed = source === 'screen' ? screenVisionAllowedRef.current : cameraVisionAllowedRef.current
+        if (!stillAllowed) throw new Error(`${source} access was turned off.`)
+
+        const data = source === 'screen'
+          ? await window.jarvis.getScreenCaptureFrame()
+          : video ? encodeVisionFrame(video) : ''
+        if (!data) throw new Error(`Could not capture a fresh ${source} frame.`)
+        if (!(source === 'screen' ? screenVisionAllowedRef.current : cameraVisionAllowedRef.current)) {
+          throw new Error(`${source} access was turned off.`)
+        }
+        frames.push(data)
+      }
+
+      if (!(source === 'screen' ? screenVisionAllowedRef.current : cameraVisionAllowedRef.current)) {
+        throw new Error(`${source} access was turned off.`)
+      }
+      const resolved = await window.jarvis.resolveVisionRequest(requestId, source, frames)
+      if (!resolved) throw new Error('Gemini is no longer waiting for this frame.')
+      setLastAiVisionCapture({ source, data: frames[frames.length - 1], frameCount: frames.length })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      setVisionError(message)
+      try {
+        await window.jarvis.resolveVisionRequest(requestId, source, undefined, message)
+      } catch (responseError) {
+        console.error('[Vision] Could not return the capture error to Gemini:', responseError)
+      }
+    } finally {
+      stream?.getTracks().forEach((track) => track.stop())
+      if (stream && video) {
+        video.pause()
+        video.srcObject = null
+      }
+      setAiVisionRequests((current) => current.filter((item) => item.requestId !== requestId))
+    }
+  }, [])
+
+  const disableVisionPermissions = useCallback(() => {
+    screenVisionAllowedRef.current = false
+    cameraVisionAllowedRef.current = false
+    setScreenVisionAllowed(false)
+    setCameraVisionAllowed(false)
+    setAiVisionRequests([])
+    setLastAiVisionCapture(null)
+    void Promise.all([
+      window.jarvis.setVisionPermission('screen', false),
+      window.jarvis.setVisionPermission('camera', false),
+      window.jarvis.stopScreenCapture(),
+    ]).catch((error: unknown) => {
+      console.error('[Vision] Could not fully revoke vision access:', error)
+    })
+  }, [])
+
+  const toggleVisionPermission = useCallback(async (source: VisionSource) => {
+    if (voiceChatStatusRef.current !== 'listening' && voiceChatStatusRef.current !== 'speaking') {
+      setVisionError('Start Live Chat before enabling Gemini vision access.')
+      return
+    }
+
+    const currentlyAllowed = source === 'screen' ? screenVisionAllowedRef.current : cameraVisionAllowedRef.current
+    const enabled = !currentlyAllowed
+    setVisionError('')
+    if (source === 'screen') setVisionRequestSource(enabled ? 'screen' : null)
+
+    if (!enabled) {
+      if (source === 'screen') {
+        screenVisionAllowedRef.current = false
+        setScreenVisionAllowed(false)
+      } else {
+        cameraVisionAllowedRef.current = false
+        setCameraVisionAllowed(false)
+      }
+      setLastAiVisionCapture((capture) => capture?.source === source ? null : capture)
+      try {
+        await window.jarvis.setVisionPermission(source, false)
+        if (source === 'screen') await window.jarvis.stopScreenCapture()
+        if (visionSource === source) stopVisionCapture()
+      } catch (error) {
+        setVisionError(error instanceof Error ? error.message : String(error))
+      } finally {
+        if (source === 'screen') setVisionRequestSource(null)
+      }
+      return
+    }
+
+    try {
+      if (source === 'screen') {
+        const selectedSource = await window.jarvis.getScreenSource(true)
+        if (!selectedSource) {
+          await window.jarvis.stopScreenCapture()
+          return
+        }
+        if (voiceChatStatusRef.current !== 'listening' && voiceChatStatusRef.current !== 'speaking') {
+          await window.jarvis.stopScreenCapture()
+          return
+        }
+      }
+
+      if (source === 'screen') {
+        screenVisionAllowedRef.current = true
+        setScreenVisionAllowed(true)
+      } else {
+        cameraVisionAllowedRef.current = true
+        setCameraVisionAllowed(true)
+      }
+      await window.jarvis.setVisionPermission(source, true)
+    } catch (error) {
+      if (source === 'screen') {
+        screenVisionAllowedRef.current = false
+        setScreenVisionAllowed(false)
+        await window.jarvis.stopScreenCapture()
+      } else {
+        cameraVisionAllowedRef.current = false
+        setCameraVisionAllowed(false)
+      }
+      setVisionError(error instanceof Error ? error.message : String(error))
+    } finally {
+      if (source === 'screen') setVisionRequestSource(null)
+    }
+  }, [stopVisionCapture, visionSource])
+
+  const stopVoiceAudio = useCallback(() => {
+    stopVoiceMicrophone()
+    stopVoicePlayback()
+    const context = voiceContextRef.current
+    voiceContextRef.current = null
+    if (context && context.state !== 'closed') void context.close()
+  }, [stopVoiceMicrophone, stopVoicePlayback])
+
+  const startVoiceAudio = useCallback(async () => {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        sampleRate: 16_000,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    })
+    voiceStreamRef.current = stream
+
+    try {
+      const context = new AudioContext({ sampleRate: 16_000 })
+      voiceContextRef.current = context
+      await context.resume()
+      const source = context.createMediaStreamSource(stream)
+      const processor = context.createScriptProcessor(1024, 1, 1)
+      const muteMonitor = context.createGain()
+      muteMonitor.gain.value = 0
+      processor.onaudioprocess = (event) => {
+        if (voiceContextRef.current !== context) return
+        if (voiceChatStatusRef.current !== 'listening') {
+          window.jarvis.sendVoiceAudio(new ArrayBuffer(event.inputBuffer.getChannelData(0).length * 2))
+          return
+        }
+        const samples = event.inputBuffer.getChannelData(0)
+        const pcmBuffer = new ArrayBuffer(samples.length * 2)
+        const pcm = new DataView(pcmBuffer)
+        for (let index = 0; index < samples.length; index++) {
+          const sample = Math.max(-1, Math.min(1, samples[index]))
+          pcm.setInt16(index * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true)
+        }
+        window.jarvis.sendVoiceAudio(pcmBuffer)
+      }
+      source.connect(processor)
+      processor.connect(muteMonitor)
+      muteMonitor.connect(context.destination)
+      voiceProcessorRef.current = processor
+    } catch (error) {
+      stopVoiceAudio()
+      throw error
+    }
+  }, [stopVoiceAudio])
+
+  useEffect(() => {
+    if (!visionStream || !visionSource) return
+
+    const preview = visionPreviewRef.current
+    if (!preview) return
+    preview.srcObject = visionStream
+    let active = true
+    let interval: number | null = null
+
+    const captureFrame = async () => {
+      if (!active || visionFrameSendingRef.current || preview.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return
+
+      let imageData: string
+      try {
+        imageData = encodeVisionFrame(preview)
+      } catch (error) {
+        setVisionError(error instanceof Error ? error.message : String(error))
+        stopVisionCapture()
+        return
+      }
+
+      visionFrameSendingRef.current = true
+      try {
+        await window.jarvis.sendVisionFrame(visionSource, imageData)
+      } catch (error) {
+        if (active) {
+          setVisionError(error instanceof Error ? error.message : String(error))
+          stopVisionCapture()
+        }
+      } finally {
+        visionFrameSendingRef.current = false
+      }
+    }
+
+    void preview.play().then(() => {
+      if (!active) return
+      void captureFrame()
+      interval = window.setInterval(() => { void captureFrame() }, 1000)
+    }).catch((error: unknown) => {
+      if (!active) return
+      setVisionError(error instanceof Error ? error.message : String(error))
+      stopVisionCapture()
+    })
+
+    return () => {
+      active = false
+      if (interval !== null) window.clearInterval(interval)
+      if (preview.srcObject === visionStream) preview.srcObject = null
+    }
+  }, [stopVisionCapture, visionSource, visionStream])
+
+  useEffect(() => {
+    if (visionSource !== 'screen' || !screenCaptureActiveRef.current) return
+
+    let active = true
+    let interval: number | null = null
+    const captureFrame = async () => {
+      if (!active || screenFrameSendingRef.current) return
+      screenFrameSendingRef.current = true
+      try {
+        const imageData = await window.jarvis.getScreenCaptureFrame()
+        if (!active || !screenCaptureActiveRef.current) return
+        setScreenPreviewImage(imageData)
+        await window.jarvis.sendVisionFrame('screen', imageData)
+      } catch (error) {
+        if (active) {
+          setVisionError(error instanceof Error ? error.message : String(error))
+          stopVisionCapture()
+        }
+      } finally {
+        screenFrameSendingRef.current = false
+      }
+    }
+
+    void captureFrame()
+    interval = window.setInterval(() => { void captureFrame() }, 1000)
+    return () => {
+      active = false
+      if (interval !== null) window.clearInterval(interval)
+    }
+  }, [stopVisionCapture, visionSource])
+
+  const playVoiceAudio = useCallback((base64: string, sampleRate: number) => {
+    const context = voiceContextRef.current
+    if (!context || context.state === 'closed') return
+    if (context.state === 'suspended') void context.resume()
+    const binary = window.atob(base64)
+    const sampleCount = Math.floor(binary.length / 2)
+    const audio = context.createBuffer(1, sampleCount, sampleRate)
+    const output = audio.getChannelData(0)
+    for (let index = 0; index < sampleCount; index++) {
+      const sample = binary.charCodeAt(index * 2) | (binary.charCodeAt(index * 2 + 1) << 8)
+      output[index] = (sample & 0x8000) ? (sample - 0x10000) / 0x8000 : sample / 0x7fff
+    }
+
+    const source = context.createBufferSource()
+    source.buffer = audio
+    source.connect(context.destination)
+    source.onended = () => voiceSourcesRef.current.delete(source)
+    const startAt = Math.max(context.currentTime, nextPlaybackTimeRef.current)
+    nextPlaybackTimeRef.current = startAt + audio.duration
+    voiceSourcesRef.current.add(source)
+    source.start(startAt)
+  }, [])
 
   useEffect(() => {
     window.jarvis.getAssistantName().then(setAssistantName)
     window.jarvis.getUserName().then(setUserName)
+    const unsubscribeChatHistory = window.jarvis.onChatHistoryRestored(setMessages)
     window.jarvis.chatHistory().then(setMessages)
     window.jarvis.getTtsInTextChat().then(setTtsEnabled)
 
@@ -172,7 +606,64 @@ export default function ChatPanel() {
     window.jarvis.getDownloadHistory?.().then((history: any) => {
       if (history && history.length > 0) setDownloadHistory(history)
     })
+    return unsubscribeChatHistory
   }, [])
+
+  useEffect(() => {
+    const unsubscribe = window.jarvis.onVoiceChatEvent((event) => {
+      if (event.type === 'status') {
+        voiceChatStatusRef.current = event.status
+        setVoiceChatStatus(event.status)
+        if (event.status === 'fallback' || event.status === 'idle') {
+          stopVisionCapture()
+          disableVisionPermissions()
+        }
+        if (event.status === 'fallback') stopVoiceMicrophone()
+        if (event.status === 'idle') stopVoiceAudio()
+      } else if (event.type === 'transcription') {
+        setMessages((current) => [...current, {
+          role: event.role,
+          content: event.text,
+          timestamp: nowMillis(),
+        }])
+      } else if (event.type === 'audio') {
+        try {
+          playVoiceAudio(event.data, event.sampleRate)
+        } catch (error) {
+          setVoiceChatError(error instanceof Error ? error.message : String(error))
+          stopVoiceAudio()
+          void window.jarvis.chatStopVoice()
+        }
+      } else if (event.type === 'vision-request') {
+        void captureGeminiVisionRequest(event)
+      } else if (event.type === 'interrupt') {
+        stopVoicePlayback()
+      } else {
+        setVoiceChatError(event.message)
+        voiceChatStatusRef.current = 'idle'
+        setVoiceChatStatus('idle')
+        stopVisionCapture()
+        disableVisionPermissions()
+        stopVoiceAudio()
+      }
+    })
+    return () => {
+      unsubscribe()
+      stopVisionCapture()
+      snapshotRequestGenerationRef.current += 1
+      snapshotRequestSourceRef.current = null
+      stopVoiceAudio()
+      void window.jarvis.chatStopVoice()
+    }
+  }, [
+    captureGeminiVisionRequest,
+    disableVisionPermissions,
+    playVoiceAudio,
+    stopVoiceAudio,
+    stopVoiceMicrophone,
+    stopVoicePlayback,
+    stopVisionCapture,
+  ])
 
   // ✅ Download Progress Listener
   useEffect(() => {
@@ -215,7 +706,7 @@ export default function ChatPanel() {
   useEffect(() => {
     if (!window.jarvis.onReminderFired) return
     const unsub = window.jarvis.onReminderFired((data) => {
-      const reminderMsg: ChatMessage = { role: 'assistant', content: `⏰ REMINDER: ${data.text}`, timestamp: Date.now() }
+      const reminderMsg: ChatMessage = { role: 'assistant', content: `⏰ REMINDER: ${data.text}`, timestamp: nowMillis() }
       setMessages((prev) => [...prev, reminderMsg])
     })
     return () => unsub()
@@ -224,7 +715,7 @@ export default function ChatPanel() {
   useEffect(() => {
     if (!window.jarvis.onSystemAlert) return
     const unsub = window.jarvis.onSystemAlert((data) => {
-      const alertMsg: ChatMessage = { role: 'assistant', content: `⚠️ ${data.message}`, timestamp: Date.now() }
+      const alertMsg: ChatMessage = { role: 'assistant', content: `⚠️ ${data.message}`, timestamp: nowMillis() }
       setMessages((prev) => [...prev, alertMsg])
     })
     return () => unsub()
@@ -233,7 +724,7 @@ export default function ChatPanel() {
   useEffect(() => {
     return window.jarvis.onChatAcknowledgment(({ id, text, requiresPlayback }) => {
       if (requiresPlayback) return
-      const message: ChatMessage = { role: 'assistant', content: text, timestamp: Date.now() }
+      const message: ChatMessage = { role: 'assistant', content: text, timestamp: nowMillis() }
       pendingDisplayAcknowledgment.current = { id, message }
       lastAcknowledgment.current = message
       setMessages((previous) => [...previous, message])
@@ -249,7 +740,7 @@ export default function ChatPanel() {
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, loading, activeDownloads])
+  }, [messages, loading, activeDownloads, desktopTaskProgress])
 
   const detectLanguage = (text: string): 'ur' | 'en' => {
     const urduRegex = /[\u0600-\u06FF]/
@@ -291,29 +782,207 @@ export default function ChatPanel() {
     await window.jarvis.saveTtsInTextChat(newValue)
   }
 
-  // ✅ Generate Pairing Code & QR
-// ✅ Generate QR with User UID
-const handleConnectPhone = async () => {
-  const userUid = auth.currentUser?.uid
-  if (!userUid) return
+  const toggleVoiceChat = async () => {
+    if (voiceStartingRef.current) return
+    setVoiceChatError('')
+    try {
+      if (voiceChatStatus !== 'idle') {
+        stopVisionCapture()
+        await window.jarvis.chatStopVoice()
+        stopVoiceAudio()
+        setVoiceChatStatus('idle')
+        return
+      }
 
-  setPairingCode(userUid) // ✅ UID as QR value
-  setShowQR(true)
-}
+      voiceStartingRef.current = true
+      setVoiceChatStatus('connecting')
+      setVoiceChatError('')
+      const result = await window.jarvis.chatSendVoice()
+      if (!result.ok) throw new Error(result.error || 'Could not start voice chat')
+      await startVoiceAudio()
+      setVoiceChatStatus('listening')
+    } catch (error) {
+      stopVisionCapture()
+      stopVoiceAudio()
+      await window.jarvis.chatStopVoice()
+      setVoiceChatStatus('idle')
+      setVoiceChatError(error instanceof Error ? error.message : String(error))
+    } finally {
+      voiceStartingRef.current = false
+    }
+  }
+
+  const startVisionCapture = async (source: VisionSource) => {
+    if (visionSource || visionStreamRef.current || visionRequestSourceRef.current || snapshotRequestSourceRef.current) return
+    if (voiceChatStatusRef.current !== 'listening' && voiceChatStatusRef.current !== 'speaking') {
+      setVisionError('Start Live Chat before sharing your screen or camera.')
+      return
+    }
+
+    setVisionError('')
+    const requestGeneration = ++visionRequestGenerationRef.current
+    visionRequestSourceRef.current = source
+    setVisionRequestSource(source)
+    try {
+      if (source === 'screen') {
+        const sourceId = await window.jarvis.getScreenSource(true)
+        if (!sourceId) throw new DOMException('Screen sharing was canceled.', 'AbortError')
+        if (
+          requestGeneration !== visionRequestGenerationRef.current
+          || (voiceChatStatusRef.current !== 'listening' && voiceChatStatusRef.current !== 'speaking')
+        ) {
+          await window.jarvis.stopScreenCapture()
+          return
+        }
+
+        screenCaptureActiveRef.current = true
+        visionRequestSourceRef.current = null
+        setVisionRequestSource(null)
+        setVisionSource('screen')
+        return
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { frameRate: { ideal: 5, max: 10 }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
+      })
+
+      if (
+        requestGeneration !== visionRequestGenerationRef.current
+        || (voiceChatStatusRef.current !== 'listening' && voiceChatStatusRef.current !== 'speaking')
+      ) {
+        stream.getTracks().forEach((track) => track.stop())
+        return
+      }
+
+      visionRequestSourceRef.current = null
+      setVisionRequestSource(null)
+      visionStreamRef.current = stream
+      stream.getVideoTracks().forEach((track) => {
+        track.addEventListener('ended', () => {
+          if (visionStreamRef.current === stream) stopVisionCapture()
+        }, { once: true })
+      })
+      setVisionSource(source)
+      setVisionStream(stream)
+    } catch (error) {
+      if (requestGeneration === visionRequestGenerationRef.current) {
+        visionRequestSourceRef.current = null
+        setVisionRequestSource(null)
+        setVisionError(error instanceof Error ? error.message : String(error))
+      }
+    }
+  }
+
+  const captureChatSnapshot = async (source: VisionSource) => {
+    if (snapshotRequestSourceRef.current) return
+    setVisionError('')
+
+    if (source === 'screen' && visionSource === 'screen') {
+      if (!screenPreviewImage) {
+        setVisionError('Wait for the first screen frame before capturing a snapshot.')
+        return
+      }
+      setChatVisionImage({ source, data: screenPreviewImage })
+      return
+    }
+
+    if (visionStreamRef.current) {
+      if (visionSource !== source) {
+        setVisionError(`Stop sharing the ${visionSource} before capturing the ${source}.`)
+        return
+      }
+      const preview = visionPreviewRef.current
+      if (!preview || preview.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
+        setVisionError('The live preview is not ready yet.')
+        return
+      }
+      try {
+        setChatVisionImage({ source, data: encodeVisionFrame(preview) })
+      } catch (error) {
+        setVisionError(error instanceof Error ? error.message : String(error))
+      }
+      return
+    }
+
+    if (visionRequestSourceRef.current) {
+      setVisionError('Wait for the current screen or camera permission request to finish.')
+      return
+    }
+
+    const requestGeneration = ++snapshotRequestGenerationRef.current
+    snapshotRequestSourceRef.current = source
+    setSnapshotRequestSource(source)
+    let stream: MediaStream | null = null
+    let preview: HTMLVideoElement | null = null
+    try {
+      if (source === 'screen') {
+        const sourceId = await window.jarvis.getScreenSource()
+        if (!sourceId) throw new DOMException('Screen sharing was canceled.', 'AbortError')
+        const imageData = await window.jarvis.getScreenCaptureFrame()
+        if (requestGeneration !== snapshotRequestGenerationRef.current) return
+        setChatVisionImage({ source, data: imageData })
+        return
+      }
+
+      stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false })
+      if (requestGeneration !== snapshotRequestGenerationRef.current) return
+
+      const captureVideo = document.createElement('video')
+      preview = captureVideo
+      captureVideo.muted = true
+      captureVideo.playsInline = true
+      captureVideo.srcObject = stream
+      const frameReady = captureVideo.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+        ? Promise.resolve()
+        : new Promise<void>((resolve, reject) => {
+            captureVideo.addEventListener('loadeddata', () => resolve(), { once: true })
+            captureVideo.addEventListener('error', () => reject(new Error('Could not read a frame from the selected source.')), { once: true })
+          })
+      await captureVideo.play()
+      await frameReady
+      if (requestGeneration !== snapshotRequestGenerationRef.current) return
+
+      setChatVisionImage({ source, data: encodeVisionFrame(captureVideo) })
+    } catch (error) {
+      if (requestGeneration === snapshotRequestGenerationRef.current) {
+        setVisionError(error instanceof Error ? error.message : String(error))
+      }
+    } finally {
+      stream?.getTracks().forEach((track) => track.stop())
+      if (source === 'screen') await window.jarvis.stopScreenCapture()
+      if (preview) {
+        preview.pause()
+        preview.srcObject = null
+      }
+      if (requestGeneration === snapshotRequestGenerationRef.current) {
+        snapshotRequestSourceRef.current = null
+        setSnapshotRequestSource(null)
+      }
+    }
+  }
 
   const send = async () => {
-    const msg = input.trim()
+    const snapshot = chatVisionImage
+    const text = input.trim() || (snapshot
+      ? `Please describe this ${snapshot.source === 'screen' ? 'computer screen' : 'camera'} image and help me with what is visible.`
+      : '')
+    const msg = snapshot ? `${text}\n[${snapshot.source} snapshot attached]` : text
     if (!msg || loading) return
     setInput('')
     setLastTools([])
+    setDesktopTaskProgress([])
     pendingDisplayAcknowledgment.current = null
     lastAcknowledgment.current = null
-    const userMsg: ChatMessage = { role: 'user', content: msg, timestamp: Date.now() }
+    const userMsg: ChatMessage = { role: 'user', content: msg, timestamp: nowMillis() }
     setMessages((prev) => [...prev, userMsg])
     setLoading(true)
 
     try {
-      const reply = await window.jarvis.chatSend(msg)
+      const reply = snapshot
+        ? await window.jarvis.chatSendVision(msg, snapshot.source, snapshot.data)
+        : await window.jarvis.chatSend(msg)
+      if (snapshot) setChatVisionImage(null)
       const history = await window.jarvis.chatHistory()
       const acknowledgment = lastAcknowledgment.current
       const finalMessage = history[history.length - 1]
@@ -325,7 +994,7 @@ const handleConnectPhone = async () => {
       if (reply.toolsUsed && reply.toolsUsed.length > 0) setLastTools(reply.toolsUsed)
       if (ttsEnabled && reply.text) speakText(reply.text)
     } catch (e: any) {
-      const errMsg: ChatMessage = { role: 'assistant', content: `Error: ${e?.message || String(e)}`, timestamp: Date.now() }
+      const errMsg: ChatMessage = { role: 'assistant', content: `Error: ${e?.message || String(e)}`, timestamp: nowMillis() }
       setMessages((prev) => [...prev, errMsg])
     }
     setLoading(false)
@@ -334,6 +1003,7 @@ const handleConnectPhone = async () => {
   const clear = async () => {
     await window.jarvis.chatClear()
     setMessages([])
+    setChatVisionImage(null)
     setDownloadHistory([])
     window.jarvis.saveDownloadHistory?.([]) // ✅ Clear history from disk too
   }
@@ -351,16 +1021,6 @@ const handleConnectPhone = async () => {
         <h2 className="chat-title">💬 Chat — {assistantName}</h2>
         <div className="chat-header-actions">
           
-          {/* ✅ CONNECT PHONE BUTTON */}
-          <button
-            onClick={handleConnectPhone}
-            className="chat-button"
-            title="Connect Phone via QR"
-            style={{ background: '#28a745', borderColor: '#1e7e34', color: '#fff' }}
-          >
-            📱 Connect Phone
-          </button>
-
           {/* HISTORY BUTTON */}
           <button
             onClick={() => setShowHistory(true)}
@@ -379,11 +1039,132 @@ const handleConnectPhone = async () => {
           >
             {ttsEnabled ? '🔊 Voice ON' : '🔇 Voice OFF'}
           </button>
+          <button
+            onClick={() => { void toggleVoiceChat() }}
+            className={`chat-button chat-voice-button${voiceChatStatus !== 'idle' ? ' is-active' : ''}`}
+            title={voiceChatStatus === 'idle' ? 'Start real-time voice chat' : 'Stop real-time voice chat'}
+            aria-pressed={voiceChatStatus !== 'idle'}
+          >
+            {voiceChatStatus === 'idle' ? '🎙️ Live Chat' : '⏹ Stop'}
+          </button>
           <button onClick={clear} className="chat-button chat-clear-button" disabled={messages.length === 0 || loading}>
             Clear
           </button>
         </div>
       </header>
+      {voiceChatError && <p role="alert" style={{ color: '#ff8b8b', margin: 0 }}>{voiceChatError}</p>}
+
+      <div className="chat-vision-permissions" aria-label="Gemini vision permissions">
+        <div className="chat-vision-actions">
+          <button
+            className={`chat-button chat-vision-button${screenVisionAllowed ? ' is-active' : ''}`}
+            onClick={() => { void toggleVisionPermission('screen') }}
+            disabled={(voiceChatStatus !== 'listening' && voiceChatStatus !== 'speaking') || visionRequestSource === 'screen'}
+            aria-pressed={screenVisionAllowed}
+          >
+            {visionRequestSource === 'screen'
+              ? 'Choosing screen...'
+              : `Gemini screen access: ${screenVisionAllowed ? 'ON' : 'OFF'}`}
+          </button>
+          <button
+            className={`chat-button chat-vision-button${cameraVisionAllowed ? ' is-active' : ''}`}
+            onClick={() => { void toggleVisionPermission('camera') }}
+            disabled={voiceChatStatus !== 'listening' && voiceChatStatus !== 'speaking'}
+            aria-pressed={cameraVisionAllowed}
+          >
+            {aiVisionRequests.some((request) => request.source === 'camera')
+              ? 'Gemini is viewing camera...'
+              : `Gemini camera access: ${cameraVisionAllowed ? 'ON' : 'OFF'}`}
+          </button>
+          <span className="chat-vision-privacy">
+            Access is limited to this Live Chat. Gemini captures a frame only when it requests one; turn either toggle off to revoke access.
+          </span>
+        </div>
+        {aiVisionRequests.length > 0 && (
+          <span className="chat-vision-live-indicator" role="status">
+            Gemini is viewing your {aiVisionRequests.map((request) => request.source).join(' and ')} now.
+          </span>
+        )}
+        {lastAiVisionCapture && (
+          <div className="chat-vision-preview">
+            <img
+              src={`data:image/jpeg;base64,${lastAiVisionCapture.data}`}
+              alt={`Most recent Gemini ${lastAiVisionCapture.source} capture`}
+            />
+            <span>Last {lastAiVisionCapture.frameCount} frames Gemini viewed: {lastAiVisionCapture.source}</span>
+          </div>
+        )}
+      </div>
+
+      <div className="chat-vision-controls" aria-label="Live vision controls">
+        <div className="chat-vision-actions">
+          <button
+            className={`chat-button chat-vision-button${visionSource === 'screen' ? ' is-active' : ''}`}
+            onClick={() => visionSource === 'screen' ? stopVisionCapture() : void startVisionCapture('screen')}
+            disabled={Boolean(visionRequestSource) || Boolean(snapshotRequestSource) || (!visionSource && voiceChatStatus !== 'listening' && voiceChatStatus !== 'speaking') || visionSource === 'camera'}
+            aria-pressed={visionSource === 'screen'}
+          >
+            {visionSource === 'screen'
+              ? 'Stop screen sharing'
+              : visionRequestSource === 'screen' ? 'Waiting for screen permission…' : 'Share screen'}
+          </button>
+          <button
+            className={`chat-button chat-vision-button${visionSource === 'camera' ? ' is-active' : ''}`}
+            onClick={() => visionSource === 'camera' ? stopVisionCapture() : void startVisionCapture('camera')}
+            disabled={Boolean(visionRequestSource) || Boolean(snapshotRequestSource) || (!visionSource && voiceChatStatus !== 'listening' && voiceChatStatus !== 'speaking') || visionSource === 'screen'}
+            aria-pressed={visionSource === 'camera'}
+          >
+            {visionSource === 'camera'
+              ? 'Stop camera'
+              : visionRequestSource === 'camera' ? 'Waiting for camera permission…' : 'Share camera'}
+          </button>
+          <span className="chat-vision-privacy">
+            Frames are sent to Gemini while sharing and are not saved by this app.
+          </span>
+        </div>
+        {visionStream && visionSource && (
+          <div className="chat-vision-preview">
+            <video ref={visionPreviewRef} muted autoPlay playsInline aria-label={`Live ${visionSource} preview`} />
+            <span>Live {visionSource} preview</span>
+          </div>
+        )}
+        {visionSource === 'screen' && screenPreviewImage && (
+          <div className="chat-vision-preview">
+            <img src={`data:image/jpeg;base64,${screenPreviewImage}`} alt="Live screen preview" />
+            <span>Live screen preview</span>
+          </div>
+        )}
+        {visionError && <p className="chat-vision-error" role="alert">{visionError}</p>}
+      </div>
+
+      <div className="chat-snapshot-controls" aria-label="One-time vision capture">
+        <div className="chat-vision-actions">
+          <button
+            className="chat-button"
+            onClick={() => { void captureChatSnapshot('screen') }}
+            disabled={loading || Boolean(snapshotRequestSource) || Boolean(visionRequestSource) || (Boolean(visionSource) && visionSource !== 'screen')}
+          >
+            {snapshotRequestSource === 'screen' ? 'Waiting for screen permission…' : 'Capture screen'}
+          </button>
+          <button
+            className="chat-button"
+            onClick={() => { void captureChatSnapshot('camera') }}
+            disabled={loading || Boolean(snapshotRequestSource) || Boolean(visionRequestSource) || (Boolean(visionSource) && visionSource !== 'camera')}
+          >
+            {snapshotRequestSource === 'camera' ? 'Waiting for camera permission…' : 'Take camera photo'}
+          </button>
+          <span className="chat-vision-privacy">
+            One frame is sent only with your next message.
+          </span>
+        </div>
+        {chatVisionImage && (
+          <div className="chat-snapshot-preview">
+            <img src={`data:image/jpeg;base64,${chatVisionImage.data}`} alt={`Attached ${chatVisionImage.source} snapshot`} />
+            <span>{chatVisionImage.source === 'screen' ? 'Screen snapshot attached' : 'Camera photo attached'}</span>
+            <button type="button" className="chat-button" onClick={() => setChatVisionImage(null)}>Remove</button>
+          </div>
+        )}
+      </div>
 
       <div className="chat-messages" role="log" aria-live="polite" aria-relevant="additions">
         {messages.length === 0 && (
@@ -409,6 +1190,17 @@ const handleConnectPhone = async () => {
             )}
           </div>
         ))}
+
+        {desktopTaskProgress.length > 0 && (
+          <div className="chat-task-progress" role="status" aria-live="polite">
+            <strong>Desktop task activity</strong>
+            <ol>
+              {desktopTaskProgress.map((progress, index) => (
+                <li key={`${progress.taskId}-${index}`}>{progress.message}</li>
+              ))}
+            </ol>
+          </div>
+        )}
 
         {loading && (
           <div className="chat-message is-assistant chat-typing" aria-label={`${assistantName} is typing`}>
@@ -446,7 +1238,7 @@ const handleConnectPhone = async () => {
           rows={1}
           disabled={loading}
         />
-        <button type="submit" disabled={loading || !input.trim()} className="chat-send-button">
+        <button type="submit" disabled={loading || (!input.trim() && !chatVisionImage)} className="chat-send-button">
           Send
         </button>
       </form>
@@ -489,8 +1281,7 @@ const handleConnectPhone = async () => {
 
                   let dateStr = ''
                   if (download.timestamp) {
-                    const d = new Date(download.timestamp)
-                    dateStr = d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+                    dateStr = formatDateTime(download.timestamp, 'MMM d, h:mm a')
                   }
 
                   return (
@@ -513,34 +1304,6 @@ const handleConnectPhone = async () => {
         </div>
       )}
 
-      {/* ✅ QR CODE MODAL */}
-      {showQR && (
-        <div style={{
-          position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
-          background: 'rgba(0,0,0,0.8)', zIndex: 10000,
-          display: 'flex', alignItems: 'center', justifyContent: 'center'
-        }}>
-          <div style={{ background: '#1e1e1e', padding: 30, borderRadius: 12, textAlign: 'center', border: '1px solid #333' }}>
-            <h3 style={{ color: '#4a90d9', marginBottom: 10 }}>📱 Connect Phone</h3>
-            <p style={{ color: '#aaa', fontSize: 13, marginBottom: 20 }}>Scan this QR code or enter the 6-digit code in the app.</p>
-            
-            <div style={{ background: '#fff', padding: 15, borderRadius: 8, display: 'inline-block' }}>
-              <QRCodeSVG value={pairingCode} size={200} />
-            </div>
-            
-            <p style={{ color: '#fff', marginTop: 20, fontSize: 28, fontWeight: 'bold', letterSpacing: 8 }}>
-              {pairingCode}
-            </p>
-            
-            <button 
-              onClick={() => setShowQR(false)}
-              style={{ marginTop: 20, padding: '10px 24px', background: '#c62828', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', fontWeight: 'bold' }}
-            >
-              Close
-            </button>
-          </div>
-        </div>
-      )}
     </section>
   )
 }

@@ -36,16 +36,6 @@ async function runPowerShell(script: string, timeoutMs: number = 10000): Promise
   }
 }
 
-// ── Helper: CMD command ────────────────────────────────────────────────────
-async function runCmd(command: string, timeoutMs: number = 10000): Promise<string> {
-  try {
-    const { stdout, stderr } = await execAsync(command, { timeout: timeoutMs })
-    return (stdout || '').trim() || (stderr || '').trim()
-  } catch (e: any) {
-    throw new Error(e?.message || String(e))
-  }
-}
-
 // ══════════════════════════════════════════════════════════════════════════
 // TOOL 1: set_volume
 // ══════════════════════════════════════════════════════════════════════════
@@ -61,27 +51,6 @@ export const SET_VOLUME_TOOL = {
     },
     required: ['level'],
   },
-}
-
-// Get current volume via nircmd or PowerShell
-async function getCurrentVolume(): Promise<number | null> {
-  const nircmd = getNircmdPath()
-  if (nircmd) {
-    try {
-      // nircmd can't easily read volume; use PowerShell for reading
-    } catch {}
-  }
-
-  // PowerShell AudioDeviceCmdlets (if installed)
-  try {
-    const out = await runPowerShell(
-      `(Get-AudioDevice -PlaybackVolume) -replace '[^0-9]',''`,
-      5000,
-    )
-    const v = parseInt(out, 10)
-    if (!isNaN(v)) return v
-  } catch {}
-  return null
 }
 
 export async function setVolume(args: Record<string, any>): Promise<string> {

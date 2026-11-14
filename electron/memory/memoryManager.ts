@@ -1,20 +1,104 @@
+import { nowDate, parseDateTime, toISOString, toMillis } from '../../lib/date'
 import fs from 'node:fs'
 import path from 'node:path'
-import { app } from 'electron'
+import { getAccountDataDirectory } from '../core/accountData'
 
-// ── Paths ──────────────────────────────────────────────────────────────────
-// ✅ BRAIN FOLDER: AppData/Roaming/jarvis/Brain mein save hoga
-function getBrainDir(): string {
-  return path.join(app.getPath('userData'), 'Brain')
+let activeUserId: string | null = null
+
+export function setMemoryAccount(userId: string | null): void {
+  activeUserId = userId
 }
 
-const BRAIN_DIR = getBrainDir()
-const MEMORY_PATH = path.join(BRAIN_DIR, 'long_term.json')
+function getMemoryPaths(): { directory: string; file: string } | null {
+  if (!activeUserId) return null
+  const directory = path.join(getAccountDataDirectory(activeUserId), 'Brain')
+  return { directory, file: path.join(directory, 'long_term.json') }
+}
 
-// ✅ First time folder create karein
-if (!fs.existsSync(BRAIN_DIR)) {
-  fs.mkdirSync(BRAIN_DIR, { recursive: true })
-  console.log(`[Brain] ✅ Memory folder created at: ${BRAIN_DIR}`)
+export interface StoredChatMessage {
+  role: 'user' | 'assistant'
+  content: string
+  timestamp: number
+}
+
+function parseStoredChatMessage(value: unknown): StoredChatMessage | null {
+  if (!isRecord(value)
+    || (value.role !== 'user' && value.role !== 'assistant')
+    || typeof value.content !== 'string') return null
+
+  const parsedTimestamp = typeof value.timestamp === 'string'
+    ? parseDateTime(value.timestamp)
+    : null
+  const timestamp = typeof value.timestamp === 'number'
+    ? value.timestamp
+    : parsedTimestamp ? toMillis(parsedTimestamp) : Number.NaN
+  if (!Number.isFinite(timestamp)) return null
+
+  return {
+    role: value.role,
+    content: value.content,
+    timestamp,
+  }
+}
+
+export function mergeStoredChatHistory(...histories: StoredChatMessage[][]): StoredChatMessage[] {
+  const uniqueMessages = new Map<string, StoredChatMessage>()
+  for (const history of histories) {
+    for (const message of history) {
+      const key = `${message.timestamp}\u0000${message.role}\u0000${message.content}`
+      if (!uniqueMessages.has(key)) uniqueMessages.set(key, message)
+    }
+  }
+  return [...uniqueMessages.values()]
+    .sort((left, right) => left.timestamp - right.timestamp)
+}
+
+function getLegacyChatHistoryPath(): string | null {
+  if (!activeUserId) return null
+  const directory = path.join(getAccountDataDirectory(activeUserId), 'Brain')
+  return path.join(directory, 'chat_history.jsonl')
+}
+
+export function loadChatHistory(): StoredChatMessage[] {
+  const memoryMessages = loadMemory().chatHistory ?? []
+  const legacyFile = getLegacyChatHistoryPath()
+  if (!legacyFile || !fs.existsSync(legacyFile)) return mergeStoredChatHistory(memoryMessages)
+
+  try {
+    const legacyMessages = fs.readFileSync(legacyFile, 'utf-8')
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .flatMap((line, index): StoredChatMessage[] => {
+        try {
+          const entry: unknown = JSON.parse(line)
+          const message = parseStoredChatMessage(entry)
+          return message ? [message] : []
+        } catch (error) {
+          console.error(`[Memory] Invalid legacy chat history entry at line ${index + 1}:`, error)
+          return []
+        }
+      })
+    return mergeStoredChatHistory(memoryMessages, legacyMessages)
+  } catch (error) {
+    console.error('[Memory] Legacy chat history load failed:', error)
+    return memoryMessages
+  }
+}
+
+export function saveChatHistory(messages: StoredChatMessage[]): void {
+  const memory = loadMemory()
+  memory.chatHistory = messages
+  saveMemory(memory)
+}
+
+export function appendChatMessage(message: StoredChatMessage): void {
+  const memory = loadMemory()
+  const history = memory.chatHistory ?? []
+  if (history.some((existing) => existing.timestamp === message.timestamp
+    && existing.role === message.role
+    && existing.content === message.content)) return
+  memory.chatHistory = [...history, message]
+  saveMemory(memory)
 }
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -69,6 +153,7 @@ export interface MemoryStore {
   wishes: Record<string, MemoryEntry>
   notes: Record<string, MemoryEntry>
   sessions?: SessionEntry[]
+  chatHistory?: StoredChatMessage[]
 }
 
 // ── Empty Memory ───────────────────────────────────────────────────────────
@@ -81,16 +166,18 @@ function emptyMemory(): MemoryStore {
     wishes: {},
     notes: {},
     sessions: [],
+    chatHistory: [],
   }
 }
 
 // ── Load / Save ────────────────────────────────────────────────────────────
 export function loadMemory(): MemoryStore {
-  if (!fs.existsSync(MEMORY_PATH)) {
+  const paths = getMemoryPaths()
+  if (!paths || !fs.existsSync(paths.file)) {
     return emptyMemory()
   }
   try {
-    const raw = fs.readFileSync(MEMORY_PATH, 'utf-8')
+    const raw = fs.readFileSync(paths.file, 'utf-8')
     const data = JSON.parse(raw)
     if (typeof data === 'object' && data !== null) {
       const base = emptyMemory()
@@ -99,6 +186,12 @@ export function loadMemory(): MemoryStore {
           (data as any)[key] = (base as any)[key]
         }
       }
+      data.chatHistory = Array.isArray(data.chatHistory)
+        ? data.chatHistory.flatMap((message: unknown) => {
+            const parsed = parseStoredChatMessage(message)
+            return parsed ? [parsed] : []
+          })
+        : []
       return data as MemoryStore
     }
     return emptyMemory()
@@ -108,13 +201,92 @@ export function loadMemory(): MemoryStore {
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+export function mergeMemory(incoming: unknown): MemoryStore {
+  if (!isRecord(incoming)) return loadMemory()
+
+  const memory = loadMemory()
+  let changed = false
+  if (Array.isArray(incoming.chatHistory)) {
+    const mergedHistory = mergeStoredChatHistory(
+      memory.chatHistory ?? [],
+      incoming.chatHistory.flatMap((message) => {
+        const parsed = parseStoredChatMessage(message)
+        return parsed ? [parsed] : []
+      }),
+    )
+    if (JSON.stringify(mergedHistory) !== JSON.stringify(memory.chatHistory ?? [])) {
+      memory.chatHistory = mergedHistory
+      changed = true
+    }
+  }
+  for (const category of CATEGORIES) {
+    const remoteEntries = incoming[category]
+    if (!isRecord(remoteEntries)) continue
+    for (const [key, remoteValue] of Object.entries(remoteEntries)) {
+      const value = typeof remoteValue === 'string'
+        ? remoteValue
+        : isRecord(remoteValue) && typeof remoteValue.value === 'string'
+          ? remoteValue.value
+          : ''
+      if (!value.trim()) continue
+      const updated = isRecord(remoteValue) && typeof remoteValue.updated === 'string'
+        ? remoteValue.updated
+        : '0000-00-00'
+      const existing = memory[category][key]
+      if (!existing || updated >= existing.updated) {
+        if (!existing || existing.value !== value || existing.updated !== updated) {
+          memory[category][key] = { value: truncateValue(value), updated }
+          changed = true
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(incoming.sessions)) {
+    const sessions = new Map<string, SessionEntry>()
+    for (const entry of [...(memory.sessions ?? []), ...incoming.sessions]) {
+      if (!isRecord(entry) || typeof entry.date !== 'string' || typeof entry.summary !== 'string') continue
+      const session: SessionEntry = {
+        date: entry.date,
+        summary: entry.summary,
+        ...(typeof entry.language === 'string' ? { language: entry.language } : {}),
+      }
+      sessions.set(`${session.date}:${session.summary}`, session)
+    }
+    const mergedSessions = [...sessions.values()]
+      .sort((left, right) => left.date.localeCompare(right.date))
+      .slice(-_SESSION_MAX)
+    if (JSON.stringify(mergedSessions) !== JSON.stringify(memory.sessions ?? [])) {
+      memory.sessions = mergedSessions
+      changed = true
+    }
+  }
+
+  if (changed) {
+    saveMemory(memory)
+    console.log('[Memory] Merged account memory from Firestore.')
+  }
+  return memory
+}
+
 function saveMemory(memory: MemoryStore): void {
   if (!memory || typeof memory !== 'object') return
+  const paths = getMemoryPaths()
+  if (!paths) throw new Error('Cannot save memory without an active account.')
   const trimmed = trimToLimit(memory)
-  if (!fs.existsSync(BRAIN_DIR)) {
-    fs.mkdirSync(BRAIN_DIR, { recursive: true })
+  const serialized = {
+    ...trimmed,
+    chatHistory: (trimmed.chatHistory ?? []).map((message) => ({
+      ...message,
+      timestamp: toISOString(message.timestamp),
+    })),
   }
-  fs.writeFileSync(MEMORY_PATH, JSON.stringify(trimmed, null, 2), 'utf-8')
+  fs.mkdirSync(paths.directory, { recursive: true })
+  fs.writeFileSync(paths.file, JSON.stringify(serialized, null, 2), 'utf-8')
 }
 
 // ── Trim Guard ─────────────────────────────────────────────────────────────
@@ -135,14 +307,15 @@ function allEntries(memory: MemoryStore): Array<[string, string, MemoryEntry]> {
 }
 
 function trimToLimit(memory: MemoryStore): MemoryStore {
-  if (JSON.stringify(memory).length <= MEMORY_MAX_CHARS) return memory
+  const memoryFacts = (): string => JSON.stringify({ ...memory, chatHistory: undefined })
+  if (memoryFacts().length <= MEMORY_MAX_CHARS) return memory
 
   const entries = allEntries(memory)
   entries.sort((a, b) => (a[2].updated || '0000-00-00').localeCompare(b[2].updated || '0000-00-00'))
 
   const dropped: string[] = []
   for (const [cat, key] of entries) {
-    if (JSON.stringify(memory).length <= MEMORY_MAX_CHARS) break
+    if (memoryFacts().length <= MEMORY_MAX_CHARS) break
     delete (memory as any)[cat][key]
     dropped.push(`${cat}/${key}`)
     console.log(`[Memory] 🗑️  Trimmed ${cat}/${key}`)
@@ -181,7 +354,7 @@ function recursiveUpdate(target: any, updates: any): boolean {
       )
       const entry: MemoryEntry = {
         value: newVal,
-        updated: new Date().toISOString().slice(0, 10),
+        updated: toISOString(nowDate()).slice(0, 10),
       }
       const existing = target[key]
       if (!existing || typeof existing !== 'object' || existing.value !== newVal) {
@@ -338,6 +511,25 @@ export function formatMemoryForPrompt(memory: MemoryStore | null): string {
   return out.join('\n') + '\n'
 }
 
+export function formatCompleteMemoryForPrompt(memory: MemoryStore | null): string {
+  if (!memory) return ''
+
+  const lines: string[] = []
+  for (const category of CATEGORIES) {
+    const entries = memory[category]
+    const facts = Object.entries(entries)
+      .map(([key, entry]) => `${prettyKey(key)}: ${entryValue(entry)}`)
+      .filter((entry) => !entry.endsWith(': '))
+    if (facts.length > 0) lines.push(`${CATEGORY_LABELS[category] ?? prettyKey(category)}:\n${facts.join('\n')}`)
+  }
+  if (memory.sessions?.length) {
+    lines.push(`Past session summaries:\n${memory.sessions.map((session) => `- ${session.date}: ${session.summary}`).join('\n')}`)
+  }
+  return lines.length > 0
+    ? `[COMPLETE SAVED BRAIN MEMORY]\n${lines.join('\n\n')}`
+    : ''
+}
+
 // ── Recall / Search ────────────────────────────────────────────────────────
 function score(queryWords: string[], cat: string, key: string, value: string): number {
   const hayKey = prettyKey(key).toLowerCase()
@@ -362,7 +554,7 @@ export function searchMemory(query: string, limit: number = 8): string {
 
   const rows: Array<[number, string, string, string]> = []
   for (const cat of Object.keys(memory)) {
-    if (cat === 'sessions') continue
+    if (cat === 'sessions' || cat === 'chatHistory') continue
     const items = (memory as any)[cat]
     if (!items || typeof items !== 'object') continue
     for (const key of Object.keys(items)) {
@@ -403,7 +595,7 @@ export function allEntriesForUI(): UIEntry[] {
   const memory = loadMemory()
   const rows: UIEntry[] = []
   for (const cat of Object.keys(memory)) {
-    if (cat === 'sessions') continue
+    if (cat === 'sessions' || cat === 'chatHistory') continue
     const items = (memory as any)[cat]
     if (!items || typeof items !== 'object') continue
     for (const key of Object.keys(items)) {
@@ -450,12 +642,14 @@ export function saveSessionSummary(summary: string, language: string = ''): void
   const s = (summary || '').trim()
   if (!s) return
 
+  const paths = getMemoryPaths()
+  if (!paths) throw new Error('Cannot save a session without an active account.')
   const memory = loadMemory()
   let sessions = memory.sessions
   if (!Array.isArray(sessions)) sessions = []
 
   const entry: SessionEntry = {
-    date: new Date().toISOString().slice(0, 10),
+    date: toISOString(nowDate()).slice(0, 10),
     summary: s.slice(0, 280),
   }
   if (language) entry.language = language
@@ -463,21 +657,22 @@ export function saveSessionSummary(summary: string, language: string = ''): void
   sessions.push(entry)
   memory.sessions = sessions.slice(-_SESSION_MAX)
 
-  if (!fs.existsSync(BRAIN_DIR)) fs.mkdirSync(BRAIN_DIR, { recursive: true })
-  fs.writeFileSync(MEMORY_PATH, JSON.stringify(memory, null, 2), 'utf-8')
+  fs.mkdirSync(paths.directory, { recursive: true })
+  fs.writeFileSync(paths.file, JSON.stringify(memory, null, 2), 'utf-8')
   console.log(`[Memory] 📝 Session saved (${entry.date}): ${s.slice(0, 60)}…`)
 }
 
 export function popLastSession(): SessionEntry | null {
-  if (!fs.existsSync(MEMORY_PATH)) return null
+  const paths = getMemoryPaths()
+  if (!paths || !fs.existsSync(paths.file)) return null
   try {
-    const raw = fs.readFileSync(MEMORY_PATH, 'utf-8')
+    const raw = fs.readFileSync(paths.file, 'utf-8')
     const memory = JSON.parse(raw)
     const sessions = memory.sessions
     if (!Array.isArray(sessions) || sessions.length === 0) return null
     const entry = sessions.pop()
     memory.sessions = sessions
-    fs.writeFileSync(MEMORY_PATH, JSON.stringify(memory, null, 2), 'utf-8')
+    fs.writeFileSync(paths.file, JSON.stringify(memory, null, 2), 'utf-8')
     return entry
   } catch (e) {
     console.log(`[Memory] ⚠️ popLastSession error: ${e}`)
@@ -491,13 +686,13 @@ export function exportMemoryBackup(): string {
   return JSON.stringify(memory, null, 2)
 }
 
-export function importMemoryBackup(jsonStr: string): boolean {
-  try {
-    const memory = JSON.parse(jsonStr)
-    if (!fs.existsSync(BRAIN_DIR)) fs.mkdirSync(BRAIN_DIR, { recursive: true })
-    fs.writeFileSync(MEMORY_PATH, JSON.stringify(memory, null, 2), 'utf-8')
-    return true
-  } catch (e) {
-    return false
-  }
+export function importMemoryBackup(jsonStr: string): MemoryStore {
+  const parsed: unknown = JSON.parse(jsonStr)
+  if (!isRecord(parsed)) throw new Error('Memory backup must contain a JSON object.')
+  return mergeMemory(parsed)
+}
+
+export function loadMemoryForSync(): Omit<MemoryStore, 'chatHistory'> {
+  const { chatHistory: _chatHistory, ...memory } = loadMemory()
+  return memory
 }

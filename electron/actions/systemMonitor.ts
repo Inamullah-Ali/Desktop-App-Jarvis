@@ -1,3 +1,4 @@
+import { nowMillis } from '../../lib/date'
 import si from 'systeminformation'
 import { BrowserWindow, Notification } from 'electron'
 
@@ -15,7 +16,7 @@ const lastAlert: Record<string, number> = {
 
 // ── Alert sending ──────────────────────────────────────────────────────────
 function sendAlert(type: 'cpu' | 'ram', value: number): void {
-  const now = Date.now()
+  const now = nowMillis()
   if (now - lastAlert[type] < COOLDOWN_MS) {
     return   // Still in cooldown
   }

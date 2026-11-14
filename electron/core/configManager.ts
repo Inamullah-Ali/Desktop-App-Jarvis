@@ -1,42 +1,41 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { app } from 'electron'
+import { getAccountDataDirectory } from './accountData'
 
-// ── Paths ──────────────────────────────────────────────────────────────────
-// Electron mein __dirname hota hai, lekin packaged app mein app.getPath('userData')
-// behtar hai. Development mein project root use karenge.
-function getBaseDir(): string {
-  if (app.isPackaged) {
-    return path.dirname(app.getPath('exe'))
-  }
-  return path.join(process.cwd())
+let activeUserId: string | null = null
+
+export function setConfigAccount(userId: string | null): void {
+  if (userId) getAccountDataDirectory(userId)
+  activeUserId = userId
 }
 
-const BASE_DIR = getBaseDir()
-const CONFIG_DIR = path.join(BASE_DIR, 'config')
-const CONFIG_FILE = path.join(CONFIG_DIR, 'api_keys.json')
+function getConfigFile(): string | null {
+  if (!activeUserId) return null
+  return path.join(getAccountDataDirectory(activeUserId), 'config', 'api_keys.json')
+}
 
 // ── Helpers ────────────────────────────────────────────────────────────────
-function ensureConfigDir(): void {
-  if (!fs.existsSync(CONFIG_DIR)) {
-    fs.mkdirSync(CONFIG_DIR, { recursive: true })
-  }
+function ensureConfigDir(configFile: string): void {
+  fs.mkdirSync(path.dirname(configFile), { recursive: true })
 }
 
 function loadConfig(): Record<string, any> {
-  if (!fs.existsSync(CONFIG_FILE)) return {}
+  const configFile = getConfigFile()
+  if (!configFile || !fs.existsSync(configFile)) return {}
   try {
-    const raw = fs.readFileSync(CONFIG_FILE, 'utf-8')
+    const raw = fs.readFileSync(configFile, 'utf-8')
     return JSON.parse(raw)
   } catch (e) {
-    console.error('❌ Failed to load api_keys.json:', e)
+    console.error('[Config] Failed to load account settings:', e)
     return {}
   }
 }
 
 function saveConfig(data: Record<string, any>): void {
-  ensureConfigDir()
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(data, null, 2), 'utf-8')
+  const configFile = getConfigFile()
+  if (!configFile) throw new Error('Cannot save settings without an active account.')
+  ensureConfigDir(configFile)
+  fs.writeFileSync(configFile, JSON.stringify(data, null, 2), 'utf-8')
 }
 
 function patchConfig(fields: Record<string, any>): void {
@@ -47,7 +46,8 @@ function patchConfig(fields: Record<string, any>): void {
 
 // ── API Key ────────────────────────────────────────────────────────────────
 export function configExists(): boolean {
-  return fs.existsSync(CONFIG_FILE)
+  const configFile = getConfigFile()
+  return !!configFile && fs.existsSync(configFile)
 }
 
 export function saveApiKeys(geminiApiKey: string): void {

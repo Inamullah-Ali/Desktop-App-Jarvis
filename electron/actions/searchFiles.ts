@@ -1,3 +1,4 @@
+import { nowMillis, toISOString, toMillis } from '../../lib/date'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -73,16 +74,16 @@ function searchRecursive(
   const results: SearchResult[] = []
   const queue: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }]
   const minSizeBytes = minSizeMB > 0 ? minSizeMB * 1024 * 1024 : 0
-  const cutoffTime = daysAgo > 0 ? Date.now() - daysAgo * 24 * 60 * 60 * 1000 : 0
+  const cutoffTime = daysAgo > 0 ? nowMillis() - daysAgo * 24 * 60 * 60 * 1000 : 0
   const queryLower = query.toLowerCase().trim()
 
   let scannedDirs = 0
-  const startTime = Date.now()
+  const startTime = nowMillis()
   const MAX_TIME_MS = 30_000   // 30 second timeout
 
   while (queue.length > 0 && results.length < maxResults) {
     // Timeout check
-    if (Date.now() - startTime > MAX_TIME_MS) {
+    if (nowMillis() - startTime > MAX_TIME_MS) {
       console.log(`[searchFiles] Timeout after 30s, ${results.length} results`)
       break
     }
@@ -207,7 +208,7 @@ export async function searchFiles(args: Record<string, any>): Promise<string> {
     `minSize=${minSizeMB}MB daysAgo=${daysAgo} max=${maxResults}`,
   )
 
-  const startTime = Date.now()
+  const startTime = nowMillis()
 
   const results = searchRecursive(
     HOME,
@@ -219,7 +220,7 @@ export async function searchFiles(args: Record<string, any>): Promise<string> {
     5,   // maxDepth
   )
 
-  const elapsed = ((Date.now() - startTime) / 1000).toFixed(1)
+  const elapsed = ((nowMillis() - startTime) / 1000).toFixed(1)
 
   if (results.length === 0) {
     const desc = [
@@ -233,11 +234,11 @@ export async function searchFiles(args: Record<string, any>): Promise<string> {
   }
 
   // Sort by modification time (newest first)
-  results.sort((a, b) => b.mtime.getTime() - a.mtime.getTime())
+  results.sort((a, b) => toMillis(b.mtime) - toMillis(a.mtime))
 
   let out = `Found ${results.length} file(s) in ${elapsed}s:\n\n`
   results.forEach((r, i) => {
-    const date = r.mtime.toISOString().slice(0, 10)
+    const date = toISOString(r.mtime).slice(0, 10)
     out += `${i + 1}. 📄 ${r.name}\n`
     out += `   📏 ${formatSize(r.size)}  |  📅 ${date}\n`
     out += `   📁 ${r.path}\n\n`
