@@ -1,66 +1,197 @@
 import { useState, useEffect } from 'react'
 
+type GeminiConfiguration = {
+  id: string
+  label: string
+  accountLabel: string
+  projectLabel: string
+  status: 'not_tested' | 'connected' | 'quota_exceeded' | 'unavailable' | 'timeout' | 'invalid_key' | 'permission_or_billing' | 'error'
+  lastTestedAt: number | null
+  lastError: string | null
+  active: boolean
+}
+
+type GeminiConfigurationDraft = {
+  id: string
+  apiKey: string
+  label: string
+  accountLabel: string
+  projectLabel: string
+}
+
+const emptyGeminiDraft: GeminiConfigurationDraft = {
+  id: '',
+  apiKey: '',
+  label: '',
+  accountLabel: '',
+  projectLabel: '',
+}
+
 export default function TestGemini() {
-  const [apiKey, setApiKey] = useState('')
-  const [configured, setConfigured] = useState(false)
+  const [geminiConfigurations, setGeminiConfigurations] = useState<GeminiConfiguration[]>([])
+  const [geminiDraft, setGeminiDraft] = useState<GeminiConfigurationDraft>(emptyGeminiDraft)
+  const [openaiApiKey, setOpenaiApiKey] = useState('')
+  const [openaiConfigured, setOpenaiConfigured] = useState(false)
+  const [chatProvider, setChatProvider] = useState<'gemini' | 'openai' | null>(null)
   const [reply, setReply] = useState('')
-  const [loading, setLoading] = useState(false)
+  const [loadingConfigurationId, setLoadingConfigurationId] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [assistantName, setAssistantName] = useState('JARVIS')
   const [userName, setUserName] = useState('')
   const [voice, setVoice] = useState('')
   const [voices, setVoices] = useState<string[]>([])
+  const [autoStartSettings, setAutoStartSettings] = useState({
+    enabled: false,
+    supported: false,
+    message: 'Checking Windows Task Scheduler…',
+  })
+  const [autoStartSaving, setAutoStartSaving] = useState(false)
 
   // ✅ Naya: Command prefix
   const [commandPrefix, setCommandPrefix] = useState('Jarvis')
 
+  const refreshApiConfigurations = async () => {
+    const [configurations, provider, hasOpenAI] = await Promise.all([
+      window.jarvis.listGeminiApiConfigurations(),
+      window.jarvis.getChatProvider(),
+      window.jarvis.hasOpenAIApiKey(),
+    ])
+    setGeminiConfigurations(configurations)
+    setChatProvider(provider)
+    setOpenaiConfigured(hasOpenAI)
+  }
+
   // ── Load current config on mount ─────────────────────────────────────────
   useEffect(() => {
-    window.jarvis.isConfigured().then(setConfigured)
+    void refreshApiConfigurations().catch((loadError: unknown) => {
+      setError(loadError instanceof Error ? loadError.message : String(loadError))
+    })
     window.jarvis.getAssistantName().then(setAssistantName)
     window.jarvis.getUserName().then(setUserName)
     window.jarvis.getVoice().then(setVoice)
     window.jarvis.getVoices().then(setVoices)
-    window.jarvis.getKey().then((k) => {
-      if (k) setApiKey(k)
-    })
+    window.jarvis.getAutoStartSettings()
+      .then(setAutoStartSettings)
+      .catch((loadError: unknown) => {
+        setAutoStartSettings({
+          enabled: false,
+          supported: false,
+          message: loadError instanceof Error ? loadError.message : String(loadError),
+        })
+      })
     // ✅ Load command prefix
     window.jarvis.getCommandPrefix().then((p) => {
       if (p) setCommandPrefix(p)
     })
   }, [])
 
-  // ── Save API key ─────────────────────────────────────────────────────────
-  const saveKey = async () => {
-    if (!apiKey.trim()) {
-      setError('API key khali hai')
+  const saveGeminiConfiguration = async () => {
+    if (!geminiDraft.id && !geminiDraft.apiKey.trim()) {
+      setError('Gemini API key khali hai')
       return
     }
-    await window.jarvis.saveKey(apiKey.trim())
-    const ok = await window.jarvis.isConfigured()
-    setConfigured(ok)
-    setError('')
-    if (ok) {
-      setReply('✅ API key save ho gayi')
+    try {
+      const input = {
+        id: geminiDraft.id,
+        apiKey: geminiDraft.apiKey.trim(),
+        label: geminiDraft.label,
+        accountLabel: geminiDraft.accountLabel,
+        projectLabel: geminiDraft.projectLabel,
+      }
+      if (geminiDraft.id) {
+        await window.jarvis.updateGeminiApiConfiguration(input)
+      } else {
+        await window.jarvis.addGeminiApiConfiguration(input)
+      }
+      setGeminiDraft(emptyGeminiDraft)
+      await refreshApiConfigurations()
+      setError('')
+      setReply('✅ Gemini API configuration securely saved')
+    } catch (saveError: unknown) {
+      setError(saveError instanceof Error ? saveError.message : String(saveError))
     }
   }
 
-  // ── Test Gemini ──────────────────────────────────────────────────────────
-  const testGemini = async () => {
-    setLoading(true)
+  const saveOpenAIKey = async () => {
+    if (!openaiApiKey.trim()) {
+      setError('OpenAI API key khali hai')
+      return
+    }
+    try {
+      await window.jarvis.saveOpenAIKey(openaiApiKey.trim())
+      setOpenaiApiKey('')
+      await refreshApiConfigurations()
+      setError('')
+      setReply('✅ OpenAI API key save ho gayi')
+    } catch (saveError: unknown) {
+      setError(saveError instanceof Error ? saveError.message : String(saveError))
+    }
+  }
+
+  const toggleAutoStart = async (enabled: boolean) => {
+    setAutoStartSaving(true)
+    setError('')
+    try {
+      setAutoStartSettings(await window.jarvis.setAutoStartEnabled(enabled))
+    } catch (settingError: unknown) {
+      setError(settingError instanceof Error ? settingError.message : String(settingError))
+    } finally {
+      setAutoStartSaving(false)
+    }
+  }
+
+  const testGeminiConfiguration = async (id: string) => {
+    setLoadingConfigurationId(id)
     setError('')
     setReply('')
     try {
-      const res = await window.jarvis.geminiTest()
+      const res = await window.jarvis.testGeminiApiConfiguration(id)
+      await refreshApiConfigurations()
       if (res.ok) {
-        setReply(res.reply || '(khali jawab)')
+        setReply(`✅ Configuration test passed: ${res.reply || 'Gemini responded successfully.'}`)
       } else {
         setError(res.error || 'Unknown error')
       }
-    } catch (e: any) {
-      setError(e?.message || String(e))
+    } catch (testError: unknown) {
+      setError(testError instanceof Error ? testError.message : String(testError))
+    } finally {
+      setLoadingConfigurationId(null)
     }
-    setLoading(false)
+  }
+
+  const activateGeminiConfiguration = async (id: string) => {
+    try {
+      await window.jarvis.activateGeminiApiConfiguration(id)
+      await refreshApiConfigurations()
+      setReply('✅ Active Gemini configuration changed. New Boss and ECC requests will use it.')
+      setError('')
+    } catch (activationError: unknown) {
+      setError(activationError instanceof Error ? activationError.message : String(activationError))
+    }
+  }
+
+  const removeGeminiConfiguration = async (configuration: GeminiConfiguration) => {
+    if (!window.confirm(`Remove "${configuration.label}"? This cannot be undone.`)) return
+    try {
+      await window.jarvis.removeGeminiApiConfiguration(configuration.id)
+      await refreshApiConfigurations()
+      setReply(`✅ Removed Gemini configuration "${configuration.label}"`)
+      setError('')
+    } catch (removeError: unknown) {
+      setError(removeError instanceof Error ? removeError.message : String(removeError))
+    }
+  }
+
+  const editGeminiConfiguration = (configuration: GeminiConfiguration) => {
+    setGeminiDraft({
+      id: configuration.id,
+      apiKey: '',
+      label: configuration.label,
+      accountLabel: configuration.accountLabel,
+      projectLabel: configuration.projectLabel,
+    })
+    setReply('Leave the key blank to keep the current secret.')
+    setError('')
   }
 
   // ── Save assistant config ────────────────────────────────────────────────
@@ -138,36 +269,120 @@ export default function TestGemini() {
   return (
     <div style={box}>
       <h1 style={{ color: '#4a90d9' }}>Phase 1 — {assistantName}</h1>
-      <p style={{ color: '#888' }}>Mark-LV ka Gemini + LLM test</p>
+      <p style={{ color: '#888' }}>Mark-LV ka Gemini + OpenAI + LLM settings</p>
 
-      {/* ── 1. API Key ──────────────────────────────────────────────────── */}
+      {/* ── 1. API Configuration ───────────────────────────────────────── */}
       <div style={section}>
-        <h3>1. Gemini API Key</h3>
+        <h3>1. Gemini API Configurations</h3>
+        <p style={{ color: '#aaa', fontSize: 13 }}>
+          Keys are encrypted with operating-system secure storage. Secrets are never read back into this page.
+        </p>
+        {geminiConfigurations.map((configuration) => (
+          <div
+            key={configuration.id}
+            style={{ border: '1px solid #444', borderRadius: 6, padding: 12, marginBottom: 10 }}
+          >
+            <strong>{configuration.label}</strong>
+            {configuration.active && <span style={{ color: '#4caf50' }}> · Active</span>}
+            <div style={{ color: '#aaa', fontSize: 13, marginTop: 4 }}>
+              {configuration.accountLabel && `Account: ${configuration.accountLabel} `}
+              {configuration.projectLabel && `Project: ${configuration.projectLabel} `}
+              Status: {configuration.status.replace(/_/g, ' ')}
+            </div>
+            {configuration.lastTestedAt && (
+              <div style={{ color: '#777', fontSize: 12 }}>
+                Last tested: {new Date(configuration.lastTestedAt).toLocaleString()}
+              </div>
+            )}
+            {configuration.lastError && (
+              <div style={{ color: '#ff8a80', fontSize: 12, marginTop: 4 }}>{configuration.lastError}</div>
+            )}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+              <button
+                onClick={() => void testGeminiConfiguration(configuration.id)}
+                disabled={loadingConfigurationId !== null}
+                style={loadingConfigurationId !== null ? btnDisabled : btn}
+              >
+                {loadingConfigurationId === configuration.id ? 'Testing…' : 'Test'}
+              </button>
+              {!configuration.active && (
+                <button onClick={() => void activateGeminiConfiguration(configuration.id)} style={btn}>
+                  Set active
+                </button>
+              )}
+              <button onClick={() => editGeminiConfiguration(configuration)} style={btn}>Edit</button>
+              <button onClick={() => void removeGeminiConfiguration(configuration)} style={{ ...btn, background: '#8b3030' }}>
+                Remove
+              </button>
+            </div>
+          </div>
+        ))}
+        <label style={label}>{geminiDraft.id ? 'Configuration label' : 'New configuration label'}</label>
         <input
-          type="password"
-          value={apiKey}
-          onChange={(e) => setApiKey(e.target.value)}
-          placeholder="Apni Gemini API key paste karein"
+          value={geminiDraft.label}
+          onChange={(e) => setGeminiDraft({ ...geminiDraft, label: e.target.value })}
+          placeholder="e.g. Personal AI Studio"
           style={input}
         />
-        <button onClick={saveKey} style={btn}>
-          Save Key
-        </button>
-        <p style={{ color: configured ? '#4caf50' : '#f44336', marginTop: 8 }}>
-          {configured ? '✅ Configured' : '❌ Not configured'}
+        <label style={{ ...label, marginTop: 10 }}>Account label (optional)</label>
+        <input
+          value={geminiDraft.accountLabel}
+          onChange={(e) => setGeminiDraft({ ...geminiDraft, accountLabel: e.target.value })}
+          placeholder="A label you recognize; not verified by Google"
+          style={input}
+        />
+        <label style={{ ...label, marginTop: 10 }}>Google Cloud project label (optional)</label>
+        <input
+          value={geminiDraft.projectLabel}
+          onChange={(e) => setGeminiDraft({ ...geminiDraft, projectLabel: e.target.value })}
+          placeholder="A label you recognize; not verified by Google"
+          style={input}
+        />
+        <label style={{ ...label, marginTop: 10 }}>Gemini API key</label>
+        <input
+          type="password"
+          autoComplete="new-password"
+          value={geminiDraft.apiKey}
+          onChange={(e) => setGeminiDraft({ ...geminiDraft, apiKey: e.target.value })}
+          placeholder={geminiDraft.id ? 'Leave blank to keep existing key' : 'Paste Gemini API key'}
+          style={input}
+        />
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button onClick={() => void saveGeminiConfiguration()} style={btn}>
+            {geminiDraft.id ? 'Update configuration' : 'Add configuration'}
+          </button>
+          {geminiDraft.id && (
+            <button onClick={() => setGeminiDraft(emptyGeminiDraft)} style={{ ...btn, background: '#444' }}>
+              Cancel edit
+            </button>
+          )}
+        </div>
+        <p style={{ color: '#888', fontSize: 12 }}>
+          Testing makes one small Gemini generation request to verify access and current availability. It does not show
+          remaining quota. Jarvis never rotates configurations automatically to bypass limits.
         </p>
       </div>
 
-      {/* ── 2. Test Gemini ──────────────────────────────────────────────── */}
       <div style={section}>
-        <h3>2. Gemini Test</h3>
-        <button
-          onClick={testGemini}
-          disabled={loading || !configured}
-          style={loading || !configured ? btnDisabled : btn}
-        >
-          {loading ? 'Testing…' : 'Test Gemini'}
+        <h3>2. OpenAI API Key</h3>
+        <input
+          type="password"
+          autoComplete="new-password"
+          value={openaiApiKey}
+          onChange={(e) => setOpenaiApiKey(e.target.value)}
+          placeholder="Apni OpenAI API key paste karein"
+          style={input}
+        />
+        <button onClick={saveOpenAIKey} style={btn}>
+          Save OpenAI Key
         </button>
+        <p style={{ color: openaiConfigured ? '#4caf50' : '#f44336', marginTop: 8 }}>
+          {openaiConfigured ? '✅ OpenAI configured' : '❌ OpenAI not configured'}
+        </p>
+        <p style={{ color: '#888', fontSize: 13 }}>
+          {chatProvider && ` Active provider: ${chatProvider === 'gemini' ? 'Gemini' : 'OpenAI'}.`}
+          {' '}Saving an OpenAI key keeps your Gemini configurations.
+        </p>
       </div>
 
       {/* ── 3. Assistant Info ───────────────────────────────────────────── */}
@@ -240,6 +455,33 @@ export default function TestGemini() {
             </button>
           ))}
         </div>
+      </div>
+
+      <div style={section}>
+        <h3>6. Windows Startup</h3>
+        <label style={{ ...label, display: 'flex', alignItems: 'center', gap: 10 }}>
+          <input
+            type="checkbox"
+            checked={autoStartSettings.enabled}
+            disabled={!autoStartSettings.supported || autoStartSaving}
+            onChange={(event) => void toggleAutoStart(event.target.checked)}
+          />
+          <span>Start with Windows (Admin Mode)</span>
+        </label>
+        <p style={{ color: '#888', fontSize: 12, marginBottom: 0 }}>
+          Registers the visible JarvisAutoStart scheduled task for this Windows account only, with highest privileges.
+          At sign-in, Jarvis starts hidden in the system tray; use the tray icon to show or quit it.
+        </p>
+        <p
+          role="status"
+          style={{
+            color: autoStartSettings.supported ? (autoStartSettings.enabled ? '#8fd3a5' : '#aaa') : '#ffcc80',
+            fontSize: 12,
+            marginBottom: 0,
+          }}
+        >
+          {autoStartSettings.message}
+        </p>
       </div>
 
       {/* ── Result ──────────────────────────────────────────────────────── */}

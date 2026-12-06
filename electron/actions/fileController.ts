@@ -6,8 +6,16 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomBytes } from 'node:crypto'
 import { shell } from 'electron'
+import fsExtra from 'fs-extra'
 import { pushUndo } from '../core/undo'
 import { createDocument, type DocumentFormat } from '../core/documentFiles'
+import {
+  movePathElevated,
+  movePathToDriveRootElevated,
+  copyPathElevated,
+} from './elevatedFileOperations'
+import { ensureRemovableDrivePolicyForWrite } from './removableDrivePolicy'
+import { writeAiTerminal } from '../core/aiTerminal'
 
 const execFileAsync = promisify(execFile)
 const HOME = os.homedir()
@@ -15,18 +23,19 @@ const SAFE_ROOTS = [HOME]
 const EXTERNAL_DRIVE_QUERY = `
 $ErrorActionPreference = 'Stop'
 $drives = @(
-  foreach ($disk in Get-CimInstance Win32_DiskDrive | Where-Object {
-    $_.InterfaceType -eq 'USB' -or $_.PNPDeviceID -like 'USBSTOR*'
-  }) {
-    foreach ($partition in @(Get-CimAssociatedInstance -InputObject $disk -Association Win32_DiskDriveToDiskPartition -ErrorAction SilentlyContinue)) {
-      foreach ($logical in @(Get-CimAssociatedInstance -InputObject $partition -Association Win32_LogicalDiskToPartition -ErrorAction SilentlyContinue)) {
-        [pscustomobject]@{
-          root = [string]$logical.DeviceID + '\\'
-          volumeName = [string]$logical.VolumeName
-          size = [double]$logical.Size
-          freeSpace = [double]$logical.FreeSpace
-          deviceId = [string]$disk.PNPDeviceID
-        }
+  foreach ($partition in @(Get-Partition | Where-Object { $_.DriveLetter })) {
+    $disk = Get-Disk -Number $partition.DiskNumber -ErrorAction SilentlyContinue
+    $physical = Get-CimInstance Win32_DiskDrive -Filter "Index = $($partition.DiskNumber)" -ErrorAction SilentlyContinue
+    $logical = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID = '$($partition.DriveLetter):'" -ErrorAction SilentlyContinue
+    if (-not $disk -or -not $physical -or -not $logical) { continue }
+    $isUsb = $disk.BusType -eq 'USB' -or $logical.DriveType -eq 2 -or $physical.InterfaceType -eq 'USB' -or $physical.PNPDeviceID -like 'USBSTOR*'
+    if ($isUsb) {
+      [pscustomobject]@{
+        root = [string]$logical.DeviceID + '\\'
+        volumeName = [string]$logical.VolumeName
+        size = [double]$logical.Size
+        freeSpace = [double]$logical.FreeSpace
+        deviceId = [string]$physical.PNPDeviceID
       }
     }
   }
@@ -34,7 +43,7 @@ $drives = @(
 if ($drives.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($drives) -Compress }
 `
 
-interface ExternalDrive {
+export interface ExternalDrive {
   root: string
   volumeName: string
   size: number
@@ -126,6 +135,28 @@ async function refreshExternalDrives(force = false): Promise<ExternalDrive[]> {
   }
 }
 
+export async function getDetectedExternalDrives(): Promise<ExternalDrive[]> {
+  return refreshExternalDrives(true)
+}
+
+function getExternalDriveForPath(target: string): ExternalDrive | undefined {
+  return externalDriveCache.find((drive) => isWithinPath(drive.root, target))
+}
+
+async function prepareExternalDriveWrite(target: string): Promise<boolean> {
+  if (!getExternalDriveForPath(target)) return false
+  await ensureRemovableDrivePolicyForWrite()
+  return true
+}
+
+function isAccessDeniedError(error: unknown): boolean {
+  const code = typeof error === 'object' && error !== null && 'code' in error
+    ? String(error.code)
+    : ''
+  return ['EACCES', 'EPERM'].includes(code)
+    || /access is denied|access denied|permission denied/i.test(getErrorMessage(error))
+}
+
 function isSafePath(target: string): boolean {
   try {
     const resolved = path.resolve(target)
@@ -145,6 +176,14 @@ function isSafePath(target: string): boolean {
   } catch {
     return false
   }
+}
+
+export function isAllowedFilePath(target: string): boolean {
+  return isSafePath(target)
+}
+
+export function isProtectedFileOperationPath(target: string): boolean {
+  return isProtectedDir(target)
 }
 
 function getShortcuts(): Record<string, string> {
@@ -224,6 +263,13 @@ function quotePowerShell(value: string): string {
   return `'${value.replace(/'/g, "''")}'`
 }
 
+function isWindowsDriveRoot(target: string): boolean {
+  if (process.platform !== 'win32') return false
+  const resolved = path.win32.resolve(target)
+  const root = path.win32.parse(resolved).root
+  return root.length === 3 && resolved.toLowerCase() === root.toLowerCase()
+}
+
 function stagePath(destination: string): string {
   return path.join(
     path.dirname(destination),
@@ -235,13 +281,51 @@ function copyPath(source: string, destination: string): void {
   if (fs.existsSync(destination)) throw new Error(`Destination already exists: ${destination}`)
   const stagedCopy = stagePath(destination)
   try {
-    fs.cpSync(source, stagedCopy, { recursive: true, errorOnExist: true, force: false })
+    fsExtra.copySync(source, stagedCopy, { errorOnExist: true, overwrite: false, dereference: false })
     if (fs.existsSync(destination)) throw new Error(`Destination already exists: ${destination}`)
     fs.renameSync(stagedCopy, destination)
   } catch (error) {
     if (fs.existsSync(stagedCopy)) fs.rmSync(stagedCopy, { recursive: true, force: true })
     throw error
   }
+}
+
+export async function copyAllowedPath(source: string, destination: string): Promise<void> {
+  if (!isSafePath(source) || !isSafePath(destination)) {
+    throw new Error('Source or destination is outside the allowed folders.')
+  }
+  if (await fsExtra.pathExists(destination)) {
+    throw new Error(`Destination already exists: ${destination}`)
+  }
+
+  const removableDestination = await prepareExternalDriveWrite(destination)
+  const stagedCopy = stagePath(destination)
+  try {
+    await fsExtra.ensureDir(path.dirname(destination))
+    await fsExtra.copy(source, stagedCopy, {
+      overwrite: false,
+      errorOnExist: true,
+      dereference: false,
+    })
+    if (await fsExtra.pathExists(destination)) {
+      throw new Error(`Destination already exists: ${destination}`)
+    }
+    await fs.promises.rename(stagedCopy, destination)
+  } catch (error) {
+    if (await fsExtra.pathExists(stagedCopy)) {
+      await fsExtra.remove(stagedCopy)
+    }
+    if (removableDestination && isAccessDeniedError(error) && !(await fsExtra.pathExists(destination))) {
+      await copyPathElevated(source, destination)
+    } else {
+      throw error
+    }
+  }
+  pushUndo(`copy "${path.basename(source)}"`, async () => {
+    if (!(await fsExtra.pathExists(destination))) return 'Already gone.'
+    await fsExtra.remove(destination)
+    return `Undid copy: ${path.basename(source)}`
+  })
 }
 
 function movePath(source: string, destination: string): void {
@@ -294,6 +378,7 @@ async function restoreFromTrash(rawOriginalPath: string): Promise<string> {
   if (!rawOriginalPath.trim()) return 'Restore ke liye list_trash se exact original_path chahiye.'
   const originalPath = path.resolve(resolvePath(rawOriginalPath))
   if (!isSafePath(originalPath)) return `Access denied: ${originalPath}`
+  await prepareExternalDriveWrite(originalPath)
   const output = await runPowerShell(`
 $ErrorActionPreference = 'Stop'
 $target = [System.IO.Path]::GetFullPath(${quotePowerShell(originalPath)})
@@ -368,6 +453,7 @@ async function formatExternalDrive(
     && candidate.size === drive.size,
   )
   if (!currentDrive) throw new Error('USB drive identity changed after confirmation; formatting cancelled.')
+  await prepareExternalDriveWrite(currentDrive.root)
 
   const output = await runPowerShell(`
 $ErrorActionPreference = 'Stop'
@@ -475,7 +561,7 @@ export const FILE_CONTROLLER_TOOL = {
       new_name: { type: 'STRING', description: 'New name for rename' },
       content: {
         type: 'STRING',
-        description: 'Text content for PDF/Word; for Excel use JSON rows such as [["Name","Amount"],["Tea",20]] or CSV/TSV.',
+        description: 'Text content for PDF/Word; for Excel provide actual non-empty data as JSON arrays, JSON objects, CSV/TSV, or a Markdown table.',
       },
       format: { type: 'STRING', description: 'Document format for create_document: pdf, word, or excel' },
       extension: { type: 'STRING', description: 'File extension for find (e.g. .pdf)' },
@@ -493,14 +579,17 @@ export const CREATE_DOCUMENT_TOOL = {
   description:
     'Creates a real PDF, Word .docx, or Excel .xlsx document in the requested folder. ' +
     'This creates the file, not plain text with an office extension, and refuses to overwrite an existing file. ' +
-    'For Excel, provide rows as JSON arrays or CSV/TSV.',
+    'For Excel, content must contain the actual non-empty worksheet rows, not just a filename or description. Use JSON arrays such as [["Roll No","Name","Marks"],["001","Ayesha",85]] or JSON objects such as [{"Roll No":"001","Name":"Ayesha","Marks":85}]. When the user explicitly requests a number of students/records/rows, the tool checks that the content has exactly that many data rows plus a header before creating the workbook. It reopens the saved workbook to verify its rows and cells and reports the verified dimensions.',
   parameters: {
     type: 'OBJECT',
     properties: {
       format: { type: 'STRING', description: 'pdf, word, or excel' },
       name: { type: 'STRING', description: 'Filename, with or without the matching extension' },
       path: { type: 'STRING', description: 'Folder shortcut such as documents or downloads, or an allowed absolute path' },
-      content: { type: 'STRING', description: 'Document text, or tabular JSON rows/CSV/TSV for Excel' },
+      content: {
+        type: 'STRING',
+        description: 'Document text, or actual non-empty JSON rows/objects, CSV/TSV, or Markdown table for Excel',
+      },
     },
     required: ['format', 'name', 'content'],
   },
@@ -515,11 +604,17 @@ export async function fileController(
   const name = String(args?.name || '')
   const destination = String(args?.destination || '')
   const newName = String(args?.new_name || '')
-  const content = String(args?.content || '')
+  const rawContent = args?.content
+  const content = typeof rawContent === 'string'
+    ? rawContent
+    : rawContent === undefined || rawContent === null
+      ? ''
+      : JSON.stringify(rawContent) ?? ''
   const format = String(args?.format || '').toLowerCase().trim()
   const extension = String(args?.extension || '')
   const requestedCount = Number(args?.count || 10)
   const count = Number.isFinite(requestedCount) ? Math.min(50, Math.max(1, requestedCount)) : 10
+  const expectedExcelDataRows = getRequestedExcelDataRows(userMessage)
 
   try {
     let driveDetectionError: string | null = null
@@ -533,14 +628,14 @@ export async function fileController(
     switch (action) {
       case 'list': return listFiles(rawPath)
       case 'read': return readFile(rawPath, name)
-      case 'write': return writeFile(rawPath, name, content)
-      case 'create_file': return await createFileOrDocument(rawPath, name, content, format)
-      case 'create_folder': return createFolder(rawPath, name)
-      case 'create_document': return await createDocumentFile(rawPath, name, format, content)
+      case 'write': return await writeFile(rawPath, name, content)
+      case 'create_file': return await createFileOrDocument(rawPath, name, content, format, expectedExcelDataRows)
+      case 'create_folder': return await createFolder(rawPath, name)
+      case 'create_document': return await createDocumentFile(rawPath, name, format, content, expectedExcelDataRows)
       case 'delete': return await deleteFile(rawPath, name)
       case 'move': return moveFile(rawPath, name, destination)
       case 'copy': return copyFile(rawPath, name, destination)
-      case 'rename': return renameFile(rawPath, name, newName)
+      case 'rename': return await renameFile(rawPath, name, newName)
       case 'find': return findFiles(rawPath, name, extension, count)
       case 'info': return getFileInfo(rawPath, name)
       case 'disk_usage': return getDiskUsage(rawPath)
@@ -564,11 +659,19 @@ export async function fileController(
   }
 }
 
+function getRequestedExcelDataRows(userMessage: string): number | undefined {
+  const match = userMessage.match(/\b(\d{1,4})\s+(?:students?|learners?|pupils?|records?|rows?|entries|employees?|people)\b/i)
+  if (!match) return undefined
+  const count = Number(match[1])
+  return Number.isSafeInteger(count) ? count : undefined
+}
+
 async function createFileOrDocument(
   rawPath: string,
   name: string,
   content: string,
   requestedFormat: string,
+  expectedExcelDataRows?: number,
 ): Promise<string> {
   const formatByExtension: Record<string, DocumentFormat> = {
     '.pdf': 'pdf',
@@ -578,9 +681,9 @@ async function createFileOrDocument(
   const inferredFormat = formatByExtension[path.extname(name).toLowerCase()]
   const format = requestedFormat || inferredFormat || ''
   if (format && (format === 'pdf' || format === 'word' || format === 'excel')) {
-    return createDocumentFile(rawPath, name, format, content)
+    return createDocumentFile(rawPath, name, format, content, expectedExcelDataRows)
   }
-  if (inferredFormat) return createDocumentFile(rawPath, name, inferredFormat, content)
+  if (inferredFormat) return createDocumentFile(rawPath, name, inferredFormat, content, expectedExcelDataRows)
   if (/\.(doc|xls)$/i.test(name)) {
     return 'Legacy .doc/.xls files are not supported. Use Word (.docx) or Excel (.xlsx).'
   }
@@ -592,6 +695,7 @@ async function createDocumentFile(
   name: string,
   requestedFormat: string,
   content: string,
+  expectedExcelDataRows?: number,
 ): Promise<string> {
   const formatExtensions: Record<DocumentFormat, string> = {
     pdf: '.pdf',
@@ -616,8 +720,13 @@ async function createDocumentFile(
   if (pathEntryExists(target)) return `A file already exists at ${target}; choose a different name to avoid overwriting it.`
 
   try {
+    await prepareExternalDriveWrite(target)
     await fs.promises.mkdir(path.dirname(target), { recursive: true })
-    await createDocument(target, format, content)
+    const summary = await createDocument(target, format, content, format === 'excel' ? expectedExcelDataRows : undefined)
+    if (format === 'excel') {
+      if (!summary) throw new Error('Excel workbook data verification did not return a summary.')
+      return `Created and verified EXCEL document: ${target} (${summary.rowCount} total rows including the header, ${summary.columnCount} columns; supplied cell values were read back).`
+    }
     return `Created ${format.toUpperCase()} document: ${target}`
   } catch (error) {
     console.error(`[fileController] Could not create ${format} document:`, error)
@@ -660,28 +769,31 @@ function readFile(rawPath: string, name: string): string {
   } catch (error: unknown) { return `Could not read file: ${getErrorMessage(error)}` }
 }
 
-function writeFile(rawPath: string, name: string, content: string): string {
+async function writeFile(rawPath: string, name: string, content: string): Promise<string> {
   const base = resolvePath(rawPath)
   const target = name ? path.join(base, name) : base
   if (!isSafePath(target)) return `Access denied: ${target}`
   try {
+    await prepareExternalDriveWrite(target)
     fs.mkdirSync(path.dirname(target), { recursive: true })
     fs.writeFileSync(target, content, 'utf-8')
     return `Written to: ${path.basename(target)}`
   } catch (error: unknown) { return `Could not write file: ${getErrorMessage(error)}` }
 }
 
-function createFile(rawPath: string, name: string, content: string): string {
+async function createFile(rawPath: string, name: string, content: string): Promise<string> {
   const base = resolvePath(rawPath)
   const target = name ? path.join(base, name) : base
   if (!isSafePath(target)) return `Access denied: ${target}`
   try {
+    await prepareExternalDriveWrite(target)
     const existed = fs.existsSync(target)
     const previous = existed ? fs.readFileSync(target, 'utf-8') : null
     fs.mkdirSync(path.dirname(target), { recursive: true })
     fs.writeFileSync(target, content, 'utf-8')
     if (existed && previous !== null) {
-      pushUndo(`create_file "${path.basename(target)}"`, () => {
+      pushUndo(`create_file "${path.basename(target)}"`, async () => {
+        await prepareExternalDriveWrite(target)
         fs.writeFileSync(target, previous, 'utf-8')
         return `Restored previous contents of "${path.basename(target)}".`
       })
@@ -695,11 +807,12 @@ function createFile(rawPath: string, name: string, content: string): string {
   } catch (error: unknown) { return `Could not create file: ${getErrorMessage(error)}` }
 }
 
-function createFolder(rawPath: string, name: string): string {
+async function createFolder(rawPath: string, name: string): Promise<string> {
   const base = resolvePath(rawPath)
   const target = name ? path.join(base, name) : base
   if (!isSafePath(target)) return `Access denied: ${target}`
   try {
+    await prepareExternalDriveWrite(target)
     const already = fs.existsSync(target)
     fs.mkdirSync(target, { recursive: true })
     if (!already) {
@@ -722,13 +835,14 @@ async function deleteFile(rawPath: string, name: string): Promise<string> {
   if (!fs.existsSync(target)) return `Not found: ${path.basename(target)}`
   if (isProtectedDir(target)) return `Protected directory.`
   try {
+    await prepareExternalDriveWrite(target)
     await shell.trashItem(target)
     pushUndo(`delete "${path.basename(target)}"`, () => restoreFromTrash(target))
     return `Moved to Trash: ${path.basename(target)}`
   } catch (error: unknown) { return `Could not delete: ${getErrorMessage(error)}` }
 }
 
-function moveFile(rawPath: string, name: string, destination: string): string {
+async function moveFile(rawPath: string, name: string, destination: string): Promise<string> {
   const base = resolvePath(rawPath)
   const src = name ? path.join(base, name) : base
   if (!fs.existsSync(src)) return `Source not found.`
@@ -736,27 +850,68 @@ function moveFile(rawPath: string, name: string, destination: string): string {
   if (!isSafePath(src)) return `Access denied (source).`
   if (isProtectedDir(src)) return 'Protected directory.'
   let dst = resolvePath(destination)
-  if (!isSafePath(dst)) return `Access denied (destination).`
+  const destinationIsDriveRoot = isWindowsDriveRoot(dst)
+  if (!isSafePath(dst) && !destinationIsDriveRoot) return `Access denied (destination).`
+  if (destinationIsDriveRoot && (!fs.existsSync(dst) || !fs.statSync(dst).isDirectory())) {
+    return `Drive root is unavailable: ${dst}`
+  }
   if (fs.existsSync(dst) && fs.statSync(dst).isDirectory()) dst = path.join(dst, path.basename(src))
+  if (!destinationIsDriveRoot && !isSafePath(dst)) return `Access denied (destination).`
   if (fs.statSync(src).isDirectory() && isWithinPath(src, dst)) {
     return 'A folder cannot be moved into itself or one of its subfolders.'
   }
+  if (fs.existsSync(dst)) return `Destination already exists: ${dst}`
   try {
-    fs.mkdirSync(path.dirname(dst), { recursive: true })
+    const removableDestination = await prepareExternalDriveWrite(dst)
     const originalSrc = src
     const finalDst = dst
-    movePath(src, dst)
-    pushUndo(`move "${path.basename(src)}"`, () => {
+    writeAiTerminal('system', `\r\n> Moving: "${src}" -> "${dst}"\r\n`)
+    if (destinationIsDriveRoot) {
+      await movePathToDriveRootElevated(src, path.win32.parse(dst).root, dst)
+    }
+    else {
+      try {
+        fs.mkdirSync(path.dirname(dst), { recursive: true })
+        movePath(src, dst)
+      } catch (error) {
+        if (removableDestination && isAccessDeniedError(error) && !fs.existsSync(dst)) {
+          await movePathElevated(src, dst)
+        } else {
+          throw error
+        }
+      }
+    }
+    pushUndo(`move "${path.basename(src)}"`, async () => {
       if (!fs.existsSync(finalDst)) return `No longer there.`
+      const removableUndoDestination = await prepareExternalDriveWrite(originalSrc)
       fs.mkdirSync(path.dirname(originalSrc), { recursive: true })
-      movePath(finalDst, originalSrc)
+      if (destinationIsDriveRoot) {
+        await movePathElevated(finalDst, originalSrc)
+      } else {
+        try {
+          movePath(finalDst, originalSrc)
+        } catch (error) {
+          if (removableUndoDestination && isAccessDeniedError(error) && !fs.existsSync(originalSrc)) {
+            await movePathElevated(finalDst, originalSrc)
+          } else {
+            throw error
+          }
+        }
+      }
       return `Moved back.`
     })
-    return `Moved: ${path.basename(src)} → ${path.dirname(dst)}`
-  } catch (error: unknown) { return `Could not move: ${getErrorMessage(error)}` }
+    writeAiTerminal('system', `Move completed: "${dst}"\r\n`)
+    return destinationIsDriveRoot
+      ? 'Folder moved successfully'
+      : `Moved: ${path.basename(src)} → ${path.dirname(dst)}`
+  } catch (error: unknown) {
+    const message = getErrorMessage(error)
+    writeAiTerminal('stderr', `Move failed: ${message}\r\n`)
+    return `Could not move: ${message}`
+  }
 }
 
-function copyFile(rawPath: string, name: string, destination: string): string {
+async function copyFile(rawPath: string, name: string, destination: string): Promise<string> {
   const base = resolvePath(rawPath)
   const src = name ? path.join(base, name) : base
   if (!fs.existsSync(src)) return `Source not found.`
@@ -770,20 +925,18 @@ function copyFile(rawPath: string, name: string, destination: string): string {
     return 'A folder cannot be copied into itself or one of its subfolders.'
   }
   try {
-    fs.mkdirSync(path.dirname(dst), { recursive: true })
-    copyPath(src, dst)
-    const copyTarget = dst
-    pushUndo(`copy "${path.basename(src)}"`, () => {
-      if (!fs.existsSync(copyTarget)) return `Already gone.`
-      if (fs.statSync(copyTarget).isDirectory()) fs.rmSync(copyTarget, { recursive: true })
-      else fs.unlinkSync(copyTarget)
-      return `Removed copy.`
-    })
+    writeAiTerminal('system', `\r\n> Copying: "${src}" -> "${dst}"\r\n`)
+    await copyAllowedPath(src, dst)
+    writeAiTerminal('system', `Copy completed: "${dst}"\r\n`)
     return `Copied: ${path.basename(src)} → ${path.dirname(dst)}`
-  } catch (error: unknown) { return `Could not copy: ${getErrorMessage(error)}` }
+  } catch (error: unknown) {
+    const message = getErrorMessage(error)
+    writeAiTerminal('stderr', `Copy failed: ${message}\r\n`)
+    return `Could not copy: ${message}`
+  }
 }
 
-function renameFile(rawPath: string, name: string, newName: string): string {
+async function renameFile(rawPath: string, name: string, newName: string): Promise<string> {
   const base = resolvePath(rawPath)
   const target = name ? path.join(base, name) : base
   if (!isSafePath(target)) return `Access denied.`
@@ -794,13 +947,31 @@ function renameFile(rawPath: string, name: string, newName: string): string {
   if (!isSafePath(newPath)) return `Access denied.`
   if (fs.existsSync(newPath)) return `A file named '${newName}' already exists.`
   try {
+    await prepareExternalDriveWrite(newPath)
     const oldPath = target
     const newFullPath = newPath
     const oldName = path.basename(target)
-    fs.renameSync(target, newPath)
-    pushUndo(`rename "${oldName}" → "${newName}"`, () => {
+    try {
+      fs.renameSync(target, newPath)
+    } catch (error) {
+      if (getExternalDriveForPath(newPath) && isAccessDeniedError(error) && !fs.existsSync(newPath)) {
+        await movePathElevated(target, newPath)
+      } else {
+        throw error
+      }
+    }
+    pushUndo(`rename "${oldName}" → "${newName}"`, async () => {
       if (!fs.existsSync(newFullPath)) return `No longer there.`
-      fs.renameSync(newFullPath, oldPath)
+      const removableUndoDestination = await prepareExternalDriveWrite(oldPath)
+      try {
+        fs.renameSync(newFullPath, oldPath)
+      } catch (error) {
+        if (removableUndoDestination && isAccessDeniedError(error) && !fs.existsSync(oldPath)) {
+          await movePathElevated(newFullPath, oldPath)
+        } else {
+          throw error
+        }
+      }
       return `Renamed back.`
     })
     return `Renamed: ${oldName} → ${newName}`

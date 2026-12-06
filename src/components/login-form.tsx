@@ -9,7 +9,7 @@ import {
   FieldSeparator,
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { useNavigate } from "react-router-dom"
+import { Link, useNavigate } from "react-router-dom"
 import { useAuthStore } from "@/store/useauthstore"
 import { LoaderCircle } from "lucide-react"
 import { useState } from "react"
@@ -133,10 +133,8 @@ export function LoginForm({
             {isGoogleSubmitting ? 'Signing in with Google...' : 'Login with Google'}
           </Button>
           <FieldDescription className="text-center">
-            Don&apos;t have an account?{" "}
-            <a href="/signup" className="underline underline-offset-4">
-              Sign up
-            </a>
+            Don't have an account?{" "}
+            <Link to="/signup">Sign up</Link>
           </FieldDescription>
         </Field>
       </FieldGroup>

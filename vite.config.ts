@@ -24,6 +24,7 @@ export default defineConfig({
                 'playwright-core',
                 '@nut-tree-fork/nut-js',
                 'pdfkit',
+                'node-pty',
               ],
             },
           },

@@ -20,12 +20,65 @@ contextBridge.exposeInMainWorld('ipcRenderer', {
 })
 
 contextBridge.exposeInMainWorld('jarvis', {
+  getAutoStartSettings: () => ipcRenderer.invoke('autostart:get'),
+  setAutoStartEnabled: (enabled) => ipcRenderer.invoke('autostart:set', enabled),
+
+  toggleAiTerminal: (visible) => ipcRenderer.invoke('toggle-ai-terminal', visible),
+  startTerminal: (cols, rows) => ipcRenderer.invoke('start-terminal', cols, rows),
+  sendTerminalKeystroke: (data) => ipcRenderer.send('terminal.keystroke', data),
+  resizeTerminal: (cols, rows) => ipcRenderer.invoke('terminal.resize', cols, rows),
+  onTerminalIncomingData: (callback) => {
+    const handler = (_event, data) => callback(data)
+    ipcRenderer.on('terminal.incomingData', handler)
+    return () => ipcRenderer.off('terminal.incomingData', handler)
+  },
+  onTerminalCommandState: (callback) => {
+    const handler = (_event, busy) => callback(busy)
+    ipcRenderer.on('terminal.commandState', handler)
+    return () => ipcRenderer.off('terminal.commandState', handler)
+  },
+  onTerminalExit: (callback) => {
+    const handler = (_event, exit) => callback(exit)
+    ipcRenderer.on('terminal.exited', handler)
+    return () => ipcRenderer.off('terminal.exited', handler)
+  },
+  getAiTerminalState: () => ipcRenderer.invoke('ai-terminal:get-state'),
+  clearAiTerminal: () => ipcRenderer.invoke('ai-terminal:clear'),
+  onAiTerminalData: (callback) => {
+    const handler = (_event, entry) => callback(entry)
+    ipcRenderer.on('terminal-data', handler)
+    return () => ipcRenderer.off('terminal-data', handler)
+  },
+  onAiTerminalCleared: (callback) => {
+    const handler = () => callback()
+    ipcRenderer.on('ai-terminal:cleared', handler)
+    return () => ipcRenderer.off('ai-terminal:cleared', handler)
+  },
+
+  onElevationFailure: (callback) => {
+    const handler = (_event, data) => callback(data)
+    ipcRenderer.on('elevation:failed', handler)
+    return () => ipcRenderer.off('elevation:failed', handler)
+  },
+  restartAsAdministrator: () => ipcRenderer.invoke('app:restart-as-administrator'),
+
   testPushNotification: () => ipcRenderer.invoke('push:test'),
+
+  // ── Setup compatibility ───────────────────────────────────────────────
+  checkSetup: () => ipcRenderer.invoke('setup:check'),
 
   // ── Config ─────────────────────────────────────────────────────────────
   isConfigured: () => ipcRenderer.invoke('config:is-configured'),
-  getKey: () => ipcRenderer.invoke('config:get-key'),
   saveKey: (key) => ipcRenderer.invoke('config:save-key', key),
+  saveOpenAIKey: (key) => ipcRenderer.invoke('config:save-openai-key', key),
+  hasOpenAIApiKey: () => ipcRenderer.invoke('config:openai-configured'),
+  listGeminiApiConfigurations: () => ipcRenderer.invoke('config:gemini-list'),
+  addGeminiApiConfiguration: (configuration) => ipcRenderer.invoke('config:gemini-add', configuration),
+  updateGeminiApiConfiguration: (configuration) => ipcRenderer.invoke('config:gemini-update', configuration),
+  testGeminiApiConfiguration: (id) => ipcRenderer.invoke('config:gemini-test', id),
+  activateGeminiApiConfiguration: (id) => ipcRenderer.invoke('config:gemini-activate', id),
+  removeGeminiApiConfiguration: (id) => ipcRenderer.invoke('config:gemini-remove', id),
+  getChatProvider: () => ipcRenderer.invoke('config:get-chat-provider'),
   getAssistantName: () => ipcRenderer.invoke('config:get-assistant-name'),
   getUserName: () => ipcRenderer.invoke('config:get-user-name'),
   saveAssistant: (assistant, user) => ipcRenderer.invoke('config:save-assistant', assistant, user),
@@ -136,6 +189,22 @@ contextBridge.exposeInMainWorld('jarvis', {
     const handler = (_event, progress) => callback(progress)
     ipcRenderer.on('desktop-task:progress', handler)
     return () => ipcRenderer.off('desktop-task:progress', handler)
+  },
+  getAgentStates: () => ipcRenderer.invoke('agent:get-states'),
+  onAgentStateUpdate: (callback) => {
+    const handler = (_event, state) => callback(state)
+    ipcRenderer.on('agent:state-update', handler)
+    return () => ipcRenderer.off('agent:state-update', handler)
+  },
+  onAgentTaskCompleted: (callback) => {
+    const handler = (_event, completion) => callback(completion)
+    ipcRenderer.on('agent:task-completed', handler)
+    return () => ipcRenderer.off('agent:task-completed', handler)
+  },
+  onSystemAgentCompleted: (callback) => {
+    const handler = (_event, notification) => callback(notification)
+    ipcRenderer.on('system:agent-completed', handler)
+    return () => ipcRenderer.off('system:agent-completed', handler)
   },
   chatAcknowledgmentPlayed: (id) => ipcRenderer.send('chat:acknowledgment-played', id),
 

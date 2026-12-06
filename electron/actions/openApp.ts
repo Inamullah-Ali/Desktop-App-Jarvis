@@ -1,6 +1,6 @@
 import { spawn, exec } from 'node:child_process'
 import { promisify } from 'node:util'
-import { statSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { shell } from 'electron'
 import os from 'node:os'
@@ -195,8 +195,8 @@ export const OPEN_APP_TOOL = {
     'the user asks to open, launch, or start an app, website, program, or folder path. ' +
     'For websites (YouTube, Gmail, Facebook, etc.) the URL will open in ' +
     'the default browser. For WhatsApp: if the app is installed, it opens ' +
-    'the app; otherwise it opens WhatsApp Web. Always call this tool — ' +
-    'never just say you opened it.',
+    'the app; otherwise it opens WhatsApp Web. For a folder explicitly requested in VS Code, use open_folder_in_vscode instead. ' +
+    'Always call the appropriate tool — never just say you opened it.',
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -208,6 +208,23 @@ export const OPEN_APP_TOOL = {
       },
     },
     required: ['app_name'],
+  },
+}
+
+export const OPEN_FOLDER_IN_VSCODE_TOOL = {
+  name: 'open_folder_in_vscode',
+  description:
+    'Opens an existing project folder in Visual Studio Code. Use this whenever the user explicitly asks to open a folder or project in VS Code. ' +
+    'Pass the exact absolute folder path; do not use open_app for this request because open_app opens folders in File Explorer.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      folder_path: {
+        type: 'STRING',
+        description: 'Exact absolute path to the existing folder, for example C:\\Users\\Inam\\Desktop\\React Website.',
+      },
+    },
+    required: ['folder_path'],
   },
 }
 
@@ -424,6 +441,79 @@ function launchWindows(appName: string): Promise<boolean> {
       console.log(`[open_app] Exception: ${e?.message || String(e)}`)
       resolve(false)
     }
+  })
+}
+
+async function findVSCodeExecutable(): Promise<string> {
+  const programFilesX86 = process.env['ProgramFiles(x86)']
+  const candidates = [
+    process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Microsoft VS Code', 'Code.exe')
+      : '',
+    process.env.ProgramFiles
+      ? path.join(process.env.ProgramFiles, 'Microsoft VS Code', 'Code.exe')
+      : '',
+    programFilesX86
+      ? path.join(programFilesX86, 'Microsoft VS Code', 'Code.exe')
+      : '',
+  ].filter(Boolean)
+  const installedPath = candidates.find((candidate) => existsSync(candidate))
+  if (installedPath) return installedPath
+
+  let lookupError = ''
+  try {
+    const { stdout } = await execAsync('where.exe code', { timeout: 3_000, windowsHide: true })
+    for (const commandPath of stdout.split(/\r?\n/).map((entry) => entry.trim()).filter(Boolean)) {
+      if (/\.exe$/i.test(commandPath) && existsSync(commandPath)) return commandPath
+      const commandDirectory = path.dirname(commandPath)
+      const executableCandidates = [
+        path.join(commandDirectory, 'Code.exe'),
+        path.resolve(commandDirectory, '..', 'Code.exe'),
+        path.resolve(commandDirectory, '..', '..', 'Code.exe'),
+      ]
+      const executablePath = executableCandidates.find((candidate) => existsSync(candidate))
+      if (executablePath) return executablePath
+    }
+  } catch (error) {
+    lookupError = error instanceof Error ? error.message : String(error)
+  }
+
+  throw new Error(
+    `Could not locate Visual Studio Code. Install it or add its command to PATH.${lookupError ? ` Lookup error: ${lookupError}` : ''}`,
+  )
+}
+
+export async function openFolderInVSCode(args: Record<string, unknown>): Promise<string> {
+  const requestedPath = typeof args.folder_path === 'string' ? args.folder_path.trim() : ''
+  if (!requestedPath) return 'An exact folder path is required to open it in Visual Studio Code.'
+  if (process.platform !== 'win32') {
+    return `Opening folders in Visual Studio Code is supported only on Windows. Detected: ${process.platform}`
+  }
+
+  const folderPath = path.resolve(requestedPath)
+  let folderStat: ReturnType<typeof statSync>
+  try {
+    folderStat = statSync(folderPath)
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && ['ENOENT', 'ENOTDIR'].includes(String(error.code))) {
+      return `Could not find folder: ${folderPath}`
+    }
+    throw error
+  }
+  if (!folderStat.isDirectory()) return `The requested path is not a folder: ${folderPath}`
+
+  const executablePath = await findVSCodeExecutable()
+  return await new Promise((resolve, reject) => {
+    const child = spawn(executablePath, ['--reuse-window', folderPath], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    child.once('error', reject)
+    child.once('spawn', () => {
+      child.unref()
+      resolve(`Opened folder in Visual Studio Code: ${folderPath}`)
+    })
   })
 }
 

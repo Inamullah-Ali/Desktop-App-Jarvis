@@ -3,10 +3,83 @@
 
 // ── JARVIS API Interface ──────────────────────────────────────────────────
 interface JarvisAPI {
+  getAutoStartSettings(): Promise<{
+    enabled: boolean
+    supported: boolean
+    message: string
+  }>
+  setAutoStartEnabled(enabled: boolean): Promise<{
+    enabled: boolean
+    supported: boolean
+    message: string
+  }>
+
+  toggleAiTerminal(visible: boolean): Promise<{
+    visible: boolean
+    entries: { id: number; time: string; stream: 'system' | 'stdout' | 'stderr'; text: string }[]
+  }>
+  startTerminal(cols: number, rows: number): Promise<void>
+  sendTerminalKeystroke(data: string): void
+  resizeTerminal(cols: number, rows: number): Promise<void>
+  onTerminalIncomingData(callback: (data: string) => void): () => void
+  onTerminalCommandState(callback: (busy: boolean) => void): () => void
+  onTerminalExit(callback: (exit: { exitCode: number; signal: number }) => void): () => void
+  getAiTerminalState(): Promise<{
+    visible: boolean
+    entries: { id: number; time: string; stream: 'system' | 'stdout' | 'stderr'; text: string }[]
+  }>
+  clearAiTerminal(): Promise<void>
+  onAiTerminalData(callback: (entry: {
+    id: number
+    time: string
+    stream: 'system' | 'stdout' | 'stderr'
+    text: string
+  }) => void): () => void
+  onAiTerminalCleared(callback: () => void): () => void
+
+  onElevationFailure(callback: (failure: { message: string; detail: string }) => void): () => void
+  restartAsAdministrator(): Promise<{ ok: boolean; error?: string }>
+
+  // Setup compatibility
+  checkSetup(): Promise<boolean>
+
   // Config
   isConfigured(): Promise<boolean>
-  getKey(): Promise<string | null>
   saveKey(key: string): Promise<boolean>
+  saveOpenAIKey(key: string): Promise<boolean>
+  hasOpenAIApiKey(): Promise<boolean>
+  listGeminiApiConfigurations(): Promise<{
+    id: string
+    label: string
+    accountLabel: string
+    projectLabel: string
+    status: 'not_tested' | 'connected' | 'quota_exceeded' | 'unavailable' | 'timeout' | 'invalid_key' | 'permission_or_billing' | 'error'
+    lastTestedAt: number | null
+    lastError: string | null
+    active: boolean
+  }[]>
+  addGeminiApiConfiguration(configuration: {
+    apiKey: string
+    label: string
+    accountLabel?: string
+    projectLabel?: string
+  }): Promise<unknown>
+  updateGeminiApiConfiguration(configuration: {
+    id: string
+    apiKey?: string
+    label: string
+    accountLabel?: string
+    projectLabel?: string
+  }): Promise<unknown>
+  testGeminiApiConfiguration(id: string): Promise<{
+    ok: boolean
+    status: 'not_tested' | 'connected' | 'quota_exceeded' | 'unavailable' | 'timeout' | 'invalid_key' | 'permission_or_billing' | 'error'
+    reply?: string
+    error?: string
+  }>
+  activateGeminiApiConfiguration(id: string): Promise<unknown>
+  removeGeminiApiConfiguration(id: string): Promise<boolean>
+  getChatProvider(): Promise<'gemini' | 'openai' | null>
   getAssistantName(): Promise<string>
   getUserName(): Promise<string>
   saveAssistant(a: string, u: string): Promise<boolean>
@@ -72,6 +145,57 @@ interface JarvisAPI {
     status: 'started' | 'running' | 'step' | 'restored'
     toolName?: string
     message: string
+    request?: string
+    employeeDone?: boolean
+    employeeError?: boolean
+    codePreview?: {
+      filePath: string
+      content: string
+      truncated: boolean
+    }
+  }) => void): () => void
+  getAgentStates(): Promise<{
+    id: string
+    name: string
+    role: string
+    status: 'idle' | 'working' | 'cancelling' | 'done' | 'error' | 'cancelled'
+    currentTask: string | null
+    progress: number
+    taskId: string | null
+    message: string
+    updatedAt: number
+  }[]>
+  onAgentStateUpdate(callback: (state: {
+    id: string
+    name: string
+    role: string
+    status: 'idle' | 'working' | 'cancelling' | 'done' | 'error' | 'cancelled'
+    currentTask: string | null
+    progress: number
+    taskId: string | null
+    message: string
+    updatedAt: number
+  }) => void): () => void
+  onAgentTaskCompleted(callback: (completion: {
+    state: {
+      id: string
+      name: string
+      role: string
+      status: 'idle' | 'working' | 'cancelling' | 'done' | 'error' | 'cancelled'
+      currentTask: string | null
+      progress: number
+      taskId: string | null
+      message: string
+      updatedAt: number
+    }
+    result?: string
+    error?: string
+  }) => void): () => void
+  onSystemAgentCompleted(callback: (notification: {
+    agentId: string
+    name: string
+    status: 'done' | 'error' | 'cancelled'
+    message: string
   }) => void): () => void
   chatAcknowledgmentPlayed(id: string): void
   chatSend(message: string): Promise<any>
@@ -102,6 +226,12 @@ interface JarvisAPI {
     cancellable?: boolean
     error?: string
     path?: string
+    title?: string
+    type?: 'video' | 'audio' | 'file'
+    timestamp?: number
+    receivedMB?: string
+    totalMB?: string
+    speedMB?: string | null
   }) => void): () => void
   cancelDownload?(id: string): Promise<void>
 

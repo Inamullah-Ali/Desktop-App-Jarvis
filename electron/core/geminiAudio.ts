@@ -1,5 +1,5 @@
 import { nowMillis } from '../../lib/date'
-import { getGeminiKey } from './configManager'
+import { getGeminiKey, sanitizeApiKeyText } from './configManager'
 
 // ── Retry Configuration ────────────────────────────────────────────────────
 const MAX_RETRIES = 3                    // Har model ke liye 3 koshish
@@ -107,7 +107,7 @@ export async function geminiAudioToTextStream(
       } catch (e: any) {
         lastError = e
         const status = extractStatus(e)
-        console.warn(`[GeminiAudio] ${model} attempt ${attempt} failed: ${String(e?.message || e).slice(0, 100)}`)
+        console.warn(`[GeminiAudio] ${model} attempt ${attempt} failed: ${sanitizeApiKeyText(e, key).slice(0, 100)}`)
 
         if (isModelGone(status) || !isRetryable(status) || attempt === MAX_RETRIES) {
           break
@@ -116,5 +116,5 @@ export async function geminiAudioToTextStream(
       }
     }
   }
-  throw lastError || new Error('All transcription models failed')
+  throw new Error(sanitizeApiKeyText(lastError || 'All transcription models failed', key))
 }

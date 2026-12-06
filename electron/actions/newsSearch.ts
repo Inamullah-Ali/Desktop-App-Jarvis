@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { BrowserWindow, shell } from 'electron'
 import { notifyDesktopDownload, type DesktopDownloadProgress } from '../core/pushNotifications'
+import { getDenoExecutablePath, getFfmpegExecutablePath, getYtDlpExecutablePath } from '../core/pathManager'
 
 declare global {
   interface Window {
@@ -608,10 +609,9 @@ export async function downloadMedia(args: Record<string, any>): Promise<string> 
 // ✅ Internal function jo asal download karta hai
 async function executeDownload(downloadId: string, url: string, audioOnly: boolean, isPlaylist: boolean, title: string): Promise<void> {
   const downloadsDir = path.join(process.env.USERPROFILE || '', 'Downloads')
-  const projectDir = process.cwd()
-  const ytdlpPath = path.join(projectDir, 'yt-dlp.exe')
-  const denoPath = path.join(projectDir, 'deno.exe')
-  const ffmpegPath = path.join(projectDir, 'ffmpeg.exe')
+  const ytdlpPath = getYtDlpExecutablePath()
+  const denoPath = getDenoExecutablePath()
+  const ffmpegPath = getFfmpegExecutablePath()
 
   try {
     console.log(`[executeDownload] Downloading: ${url}`)

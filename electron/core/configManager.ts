@@ -1,12 +1,49 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { safeStorage } from 'electron'
 import { getAccountDataDirectory } from './accountData'
 
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite'
+
 let activeUserId: string | null = null
+
+export type GeminiApiConfigurationStatus =
+  | 'not_tested'
+  | 'connected'
+  | 'quota_exceeded'
+  | 'unavailable'
+  | 'timeout'
+  | 'invalid_key'
+  | 'permission_or_billing'
+  | 'error'
+
+export type GeminiApiConfigurationSummary = {
+  id: string
+  label: string
+  accountLabel: string
+  projectLabel: string
+  status: GeminiApiConfigurationStatus
+  lastTestedAt: number | null
+  lastError: string | null
+  active: boolean
+}
+
+type StoredGeminiApiConfiguration = Omit<GeminiApiConfigurationSummary, 'active'> & {
+  encryptedApiKey: string
+}
+
+const GEMINI_CONFIGURATION_FIELD = 'gemini_configurations'
+const ACTIVE_GEMINI_CONFIGURATION_FIELD = 'active_gemini_configuration_id'
 
 export function setConfigAccount(userId: string | null): void {
   if (userId) getAccountDataDirectory(userId)
   activeUserId = userId
+  if (userId && safeStorage.isEncryptionAvailable()) migrateLegacyApiKeys()
+}
+
+export function getConfigAccountUserId(): string | null {
+  return activeUserId
 }
 
 function getConfigFile(): string | null {
@@ -35,7 +72,7 @@ function saveConfig(data: Record<string, any>): void {
   const configFile = getConfigFile()
   if (!configFile) throw new Error('Cannot save settings without an active account.')
   ensureConfigDir(configFile)
-  fs.writeFileSync(configFile, JSON.stringify(data, null, 2), 'utf-8')
+  fs.writeFileSync(configFile, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode: 0o600 })
 }
 
 function patchConfig(fields: Record<string, any>): void {
@@ -50,22 +87,362 @@ export function configExists(): boolean {
   return !!configFile && fs.existsSync(configFile)
 }
 
+function requireSecureStorage(): void {
+  if (!safeStorage.isEncryptionAvailable()) {
+    throw new Error('Operating-system secure storage is unavailable. Gemini API keys were not read or saved.')
+  }
+}
+
+function encryptApiKey(apiKey: string): string {
+  requireSecureStorage()
+  return safeStorage.encryptString(apiKey).toString('base64')
+}
+
+function decryptApiKey(encryptedApiKey: string): string {
+  requireSecureStorage()
+  return safeStorage.decryptString(Buffer.from(encryptedApiKey, 'base64'))
+}
+
+function isConfigurationStatus(value: unknown): value is GeminiApiConfigurationStatus {
+  return value === 'not_tested'
+    || value === 'connected'
+    || value === 'quota_exceeded'
+    || value === 'unavailable'
+    || value === 'timeout'
+    || value === 'invalid_key'
+    || value === 'permission_or_billing'
+    || value === 'error'
+}
+
+function isStoredGeminiConfiguration(value: unknown): value is StoredGeminiApiConfiguration {
+  if (typeof value !== 'object' || value === null) return false
+  const record = value as Record<string, unknown>
+  return typeof record.id === 'string'
+    && typeof record.label === 'string'
+    && typeof record.accountLabel === 'string'
+    && typeof record.projectLabel === 'string'
+    && typeof record.encryptedApiKey === 'string'
+    && isConfigurationStatus(record.status)
+    && (record.lastTestedAt === null || typeof record.lastTestedAt === 'number')
+    && (record.lastError === null || typeof record.lastError === 'string')
+}
+
+function readGeminiConfigurations(config: Record<string, any>): StoredGeminiApiConfiguration[] {
+  const configurations: unknown = config[GEMINI_CONFIGURATION_FIELD]
+  return Array.isArray(configurations) ? configurations.filter(isStoredGeminiConfiguration) : []
+}
+
+function migrateLegacyApiKeys(): void {
+  if (!activeUserId) return
+  const config = loadConfig()
+  let changed = false
+  const configurations = readGeminiConfigurations(config)
+  let activeId = typeof config[ACTIVE_GEMINI_CONFIGURATION_FIELD] === 'string'
+    ? config[ACTIVE_GEMINI_CONFIGURATION_FIELD] as string
+    : ''
+
+  if (typeof config.gemini_api_key === 'string' && config.gemini_api_key.trim()) {
+    const key = config.gemini_api_key.trim()
+    const id = randomUUID()
+    configurations.push({
+      id,
+      label: 'Imported Gemini configuration',
+      accountLabel: '',
+      projectLabel: '',
+      encryptedApiKey: encryptApiKey(key),
+      status: 'not_tested',
+      lastTestedAt: null,
+      lastError: null,
+    })
+    if (!activeId || !configurations.some((configuration) => configuration.id === activeId)) activeId = id
+    delete config.gemini_api_key
+    changed = true
+  }
+
+  if (typeof config.openai_api_key === 'string' && config.openai_api_key.trim()) {
+    config.openai_api_key_encrypted = encryptApiKey(config.openai_api_key.trim())
+    delete config.openai_api_key
+    changed = true
+  }
+
+  if (changed) {
+    config[GEMINI_CONFIGURATION_FIELD] = configurations
+    if (activeId) config[ACTIVE_GEMINI_CONFIGURATION_FIELD] = activeId
+    saveConfig(config)
+  }
+}
+
+function getAccountConfigWithMigratedKeys(): Record<string, any> {
+  const config = loadConfig()
+  if (typeof config.gemini_api_key === 'string' || typeof config.openai_api_key === 'string') {
+    migrateLegacyApiKeys()
+    return loadConfig()
+  }
+  return config
+}
+
+function getActiveStoredGeminiConfiguration(config = getAccountConfigWithMigratedKeys()): StoredGeminiApiConfiguration | null {
+  const activeId = config[ACTIVE_GEMINI_CONFIGURATION_FIELD]
+  if (typeof activeId !== 'string') return null
+  return readGeminiConfigurations(config).find((configuration) => configuration.id === activeId) ?? null
+}
+
+function summarizeGeminiConfiguration(
+  configuration: StoredGeminiApiConfiguration,
+  activeId: string | null,
+): GeminiApiConfigurationSummary {
+  return {
+    id: configuration.id,
+    label: configuration.label,
+    accountLabel: configuration.accountLabel,
+    projectLabel: configuration.projectLabel,
+    status: configuration.status,
+    lastTestedAt: configuration.lastTestedAt,
+    lastError: configuration.lastError,
+    active: configuration.id === activeId,
+  }
+}
+
+function cleanConfigurationLabel(value: string, fieldName: string, required: boolean, apiKey?: string): string {
+  const clean = sanitizeApiKeyText(value.trim(), apiKey).slice(0, 80)
+  if (required && !clean) throw new Error(`${fieldName} is required.`)
+  return clean
+}
+
+export function sanitizeApiKeyText(value: unknown, apiKey?: string): string {
+  let message = value instanceof Error ? value.message : String(value)
+  if (apiKey) message = message.split(apiKey).join('[REDACTED API KEY]')
+  return message.replace(
+    /\b(?:AIza[0-9A-Za-z_-]{20,}|sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b/g,
+    '[REDACTED API KEY]',
+  )
+}
+
+export function classifyGeminiApiError(error: unknown, apiKey?: string): {
+  status: GeminiApiConfigurationStatus
+  message: string
+} {
+  const message = sanitizeApiKeyText(error, apiKey).slice(0, 2_000)
+  const normalized = message.toLowerCase()
+  if (/\b429\b|resource_exhausted|quota exceeded|rate limit/.test(normalized)) {
+    return { status: 'quota_exceeded', message }
+  }
+  if (/\b503\b|unavailable|service unavailable/.test(normalized)) {
+    return { status: 'unavailable', message }
+  }
+  if (/\b504\b|deadline_exceeded|timed? out|timeout/.test(normalized)) {
+    return { status: 'timeout', message }
+  }
+  if (/\b401\b|api[_ ]key.{0,30}(invalid|not valid)|invalid api key/.test(normalized)) {
+    return { status: 'invalid_key', message }
+  }
+  if (/\b403\b|permission|billing|not authorized/.test(normalized)) {
+    return { status: 'permission_or_billing', message }
+  }
+  return { status: 'error', message }
+}
+
+export function listGeminiApiConfigurations(): GeminiApiConfigurationSummary[] {
+  const config = getAccountConfigWithMigratedKeys()
+  const activeId = typeof config[ACTIVE_GEMINI_CONFIGURATION_FIELD] === 'string'
+    ? config[ACTIVE_GEMINI_CONFIGURATION_FIELD] as string
+    : null
+  return readGeminiConfigurations(config).map((configuration) =>
+    summarizeGeminiConfiguration(configuration, activeId),
+  )
+}
+
+export function getGeminiApiConfigurationId(): string | null {
+  const config = getAccountConfigWithMigratedKeys()
+  const active = getActiveStoredGeminiConfiguration(config)
+  return active?.id ?? null
+}
+
+export function addGeminiApiConfiguration(input: {
+  apiKey: string
+  label: string
+  accountLabel?: string
+  projectLabel?: string
+}): GeminiApiConfigurationSummary {
+  const apiKey = input.apiKey.trim()
+  if (apiKey.length < 20) throw new Error('Gemini API key is too short.')
+  const config = getAccountConfigWithMigratedKeys()
+  const configuration: StoredGeminiApiConfiguration = {
+    id: randomUUID(),
+    label: cleanConfigurationLabel(input.label, 'Configuration label', true, apiKey),
+    accountLabel: cleanConfigurationLabel(input.accountLabel ?? '', 'Account label', false, apiKey),
+    projectLabel: cleanConfigurationLabel(input.projectLabel ?? '', 'Project label', false, apiKey),
+    encryptedApiKey: encryptApiKey(apiKey),
+    status: 'not_tested',
+    lastTestedAt: null,
+    lastError: null,
+  }
+  const configurations = readGeminiConfigurations(config)
+  configurations.push(configuration)
+  config[GEMINI_CONFIGURATION_FIELD] = configurations
+  saveConfig(config)
+  const activeId = typeof config[ACTIVE_GEMINI_CONFIGURATION_FIELD] === 'string'
+    ? config[ACTIVE_GEMINI_CONFIGURATION_FIELD] as string
+    : null
+  return summarizeGeminiConfiguration(configuration, activeId)
+}
+
+export function updateGeminiApiConfiguration(input: {
+  id: string
+  apiKey?: string
+  label: string
+  accountLabel?: string
+  projectLabel?: string
+}): GeminiApiConfigurationSummary {
+  const config = getAccountConfigWithMigratedKeys()
+  const configurations = readGeminiConfigurations(config)
+  const index = configurations.findIndex((configuration) => configuration.id === input.id)
+  if (index < 0) throw new Error('Gemini API configuration was not found.')
+  const current = configurations[index]
+  const apiKey = input.apiKey?.trim()
+  configurations[index] = {
+    ...current,
+    label: cleanConfigurationLabel(input.label, 'Configuration label', true, apiKey),
+    accountLabel: cleanConfigurationLabel(input.accountLabel ?? '', 'Account label', false, apiKey),
+    projectLabel: cleanConfigurationLabel(input.projectLabel ?? '', 'Project label', false, apiKey),
+    ...(apiKey
+      ? {
+          encryptedApiKey: encryptApiKey(apiKey),
+          status: 'not_tested' as const,
+          lastTestedAt: null,
+          lastError: null,
+        }
+      : {}),
+  }
+  config[GEMINI_CONFIGURATION_FIELD] = configurations
+  saveConfig(config)
+  const activeId = typeof config[ACTIVE_GEMINI_CONFIGURATION_FIELD] === 'string'
+    ? config[ACTIVE_GEMINI_CONFIGURATION_FIELD] as string
+    : null
+  return summarizeGeminiConfiguration(configurations[index], activeId)
+}
+
+export function getGeminiApiConfigurationKey(id: string): string | null {
+  const config = getAccountConfigWithMigratedKeys()
+  const configuration = readGeminiConfigurations(config).find((candidate) => candidate.id === id)
+  return configuration ? decryptApiKey(configuration.encryptedApiKey) : null
+}
+
+export function updateGeminiApiConfigurationTest(
+  id: string,
+  status: GeminiApiConfigurationStatus,
+  error?: unknown,
+  apiKey?: string,
+): void {
+  const config = getAccountConfigWithMigratedKeys()
+  const configurations = readGeminiConfigurations(config)
+  const configuration = configurations.find((candidate) => candidate.id === id)
+  if (!configuration) throw new Error('Gemini API configuration was not found.')
+  configuration.status = status
+  configuration.lastTestedAt = Date.now()
+  configuration.lastError = error === undefined ? null : sanitizeApiKeyText(error, apiKey).slice(0, 1_000)
+  config[GEMINI_CONFIGURATION_FIELD] = configurations
+  saveConfig(config)
+}
+
+export function activateGeminiApiConfiguration(id: string): GeminiApiConfigurationSummary {
+  const config = getAccountConfigWithMigratedKeys()
+  const configuration = readGeminiConfigurations(config).find((candidate) => candidate.id === id)
+  if (!configuration) throw new Error('Gemini API configuration was not found.')
+  config[ACTIVE_GEMINI_CONFIGURATION_FIELD] = id
+  config.chat_provider = 'gemini'
+  saveConfig(config)
+  return summarizeGeminiConfiguration(configuration, id)
+}
+
+export function removeGeminiApiConfiguration(id: string): void {
+  const config = getAccountConfigWithMigratedKeys()
+  const configurations = readGeminiConfigurations(config)
+  if (!configurations.some((configuration) => configuration.id === id)) {
+    throw new Error('Gemini API configuration was not found.')
+  }
+  config[GEMINI_CONFIGURATION_FIELD] = configurations.filter((configuration) => configuration.id !== id)
+  if (config[ACTIVE_GEMINI_CONFIGURATION_FIELD] === id) {
+    delete config[ACTIVE_GEMINI_CONFIGURATION_FIELD]
+  }
+  saveConfig(config)
+}
+
 export function saveApiKeys(geminiApiKey: string): void {
-  const data = loadConfig()
-  data.gemini_api_key = geminiApiKey.trim()
+  const key = geminiApiKey.trim()
+  if (key.length < 20) throw new Error('Gemini API key is invalid or too short.')
+  const data = getAccountConfigWithMigratedKeys()
+  const configurations = readGeminiConfigurations(data)
+  const active = getActiveStoredGeminiConfiguration(data)
+  if (active) {
+    active.encryptedApiKey = encryptApiKey(key)
+    active.status = 'not_tested'
+    active.lastTestedAt = null
+    active.lastError = null
+    data[GEMINI_CONFIGURATION_FIELD] = configurations
+  } else {
+    const configuration: StoredGeminiApiConfiguration = {
+      id: randomUUID(),
+      label: 'Gemini configuration',
+      accountLabel: '',
+      projectLabel: '',
+      encryptedApiKey: encryptApiKey(key),
+      status: 'not_tested',
+      lastTestedAt: null,
+      lastError: null,
+    }
+    configurations.push(configuration)
+    data[GEMINI_CONFIGURATION_FIELD] = configurations
+    data[ACTIVE_GEMINI_CONFIGURATION_FIELD] = configuration.id
+  }
+  data.chat_provider = 'gemini'
+  saveConfig(data)
+}
+
+export function saveOpenAIKey(openaiApiKey: string): void {
+  const key = openaiApiKey.trim()
+  if (!key) throw new Error('OpenAI API key cannot be empty.')
+  const data = getAccountConfigWithMigratedKeys()
+  data.openai_api_key_encrypted = encryptApiKey(key)
+  data.chat_provider = 'openai'
   saveConfig(data)
 }
 
 export function loadApiKeys(): Record<string, any> {
-  return loadConfig()
+  return getAccountConfigWithMigratedKeys()
 }
 
 export function getGeminiKey(): string | null {
-  return loadConfig().gemini_api_key || null
+  const configuration = getActiveStoredGeminiConfiguration()
+  return configuration ? decryptApiKey(configuration.encryptedApiKey) : null
+}
+
+export function getOpenAIKey(): string | null {
+  const config = getAccountConfigWithMigratedKeys()
+  const encrypted = config.openai_api_key_encrypted
+  if (typeof encrypted === 'string' && encrypted) return decryptApiKey(encrypted)
+  return null
+}
+
+export function hasOpenAIApiKey(): boolean {
+  const config = getAccountConfigWithMigratedKeys()
+  return typeof config.openai_api_key_encrypted === 'string' && config.openai_api_key_encrypted.length > 0
+}
+
+export function getChatProvider(): 'gemini' | 'openai' | null {
+  const config = getAccountConfigWithMigratedKeys()
+  const hasGeminiKey = !!getActiveStoredGeminiConfiguration(config)
+  const hasOpenAIKey = typeof config.openai_api_key_encrypted === 'string' && config.openai_api_key_encrypted.length > 0
+  if (config.chat_provider === 'openai') return hasOpenAIKey ? 'openai' : null
+  if (config.chat_provider === 'gemini') return hasGeminiKey ? 'gemini' : null
+  if (hasGeminiKey) return 'gemini'
+  if (hasOpenAIKey) return 'openai'
+  return null
 }
 
 export function isConfigured(): boolean {
-  const key = getGeminiKey()
+  const provider = getChatProvider()
+  const key = provider === 'gemini' ? getGeminiKey() : provider === 'openai' ? getOpenAIKey() : null
   return !!key && key.length > 15
 }
 

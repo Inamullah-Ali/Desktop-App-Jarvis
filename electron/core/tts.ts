@@ -1,5 +1,5 @@
 import { nowMillis } from '../../lib/date'
-import { getGeminiKey, getVoice } from './configManager'
+import { getGeminiKey, getVoice, sanitizeApiKeyText } from './configManager'
 
 // ── Gemini TTS: Text → PCM Audio (24 kHz, 16-bit mono) ─────────────────────
 export async function geminiTextToSpeech(
@@ -64,5 +64,5 @@ export async function geminiTextToSpeech(
     }
   }
 
-  throw lastError instanceof Error ? lastError : new Error(String(lastError || 'All Gemini TTS models failed.'))
+  throw new Error(sanitizeApiKeyText(lastError || 'All Gemini TTS models failed.', key))
 }

@@ -7,7 +7,7 @@ const execAsync = promisify(exec)
 
 export const WHATSAPP_APP_TOOL = {
   name: 'send_whatsapp_app_message',
-  description: 'Opens WhatsApp Desktop, waits for it to load, sends a message to a named contact, and confirms it appeared in the chat before reporting success.',
+  description: 'For a requested WhatsApp message, searches using the supplied contact name, opens the first visible result matching that name, sends the provided text, and verifies it appeared before reporting success. This is one complete workflow, not a search-only action.',
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -87,10 +87,8 @@ $searchCandidates = @()
 $otherInputCandidates = @()
 foreach ($element in $elements) {
   $current = $element.Current
-  if (($current.ControlType -ne [System.Windows.Automation.ControlType]::Edit
-      -and $current.ControlType -ne [System.Windows.Automation.ControlType]::ComboBox)
-      -or $current.IsOffscreen -or -not $current.IsEnabled
-      -or $current.BoundingRectangle.IsEmpty -or $current.BoundingRectangle.Width -lt 2) { continue }
+  $isTextInput = $current.ControlType -eq [System.Windows.Automation.ControlType]::Edit -or $current.ControlType -eq [System.Windows.Automation.ControlType]::ComboBox
+  if (-not $isTextInput -or $current.IsOffscreen -or -not $current.IsEnabled -or $current.BoundingRectangle.IsEmpty -or $current.BoundingRectangle.Width -lt 2) { continue }
   $description = "$($current.Name) $($current.AutomationId)"
   if ($description -match '(?i)search|contact|name or number|new chat|find') {
     $searchCandidates += $element
@@ -115,13 +113,13 @@ $target.SetFocus()
   throw new Error('Windows returned an invalid WhatsApp search-focus result.')
 }
 
-async function waitForWhatsAppContactResult(contactName: string): Promise<boolean> {
+async function waitForWhatsAppContactResult(contactName: string, timeoutMs = 5000): Promise<boolean> {
   const encodedContact = Buffer.from(contactName, 'utf8').toString('base64')
   const script = `
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 $contact = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedContact}'))
-$deadline = (Get-Date).AddSeconds(10)
+$deadline = (Get-Date).AddMilliseconds(${timeoutMs})
 do {
   $window = Get-Process -ErrorAction SilentlyContinue | Where-Object {
     $_.MainWindowHandle -ne 0 -and ($_.ProcessName -match 'WhatsApp' -or $_.MainWindowTitle -match 'WhatsApp')
@@ -131,7 +129,9 @@ do {
     $elements = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
     foreach ($element in $elements) {
       if ($element.Current.ControlType -eq [System.Windows.Automation.ControlType]::Edit) { continue }
-      if ($element.Current.Name.Trim().Equals($contact.Trim(), [StringComparison]::OrdinalIgnoreCase)) {
+      $elementName = $element.Current.Name
+      if ([string]::IsNullOrWhiteSpace($elementName)) { continue }
+      if ($elementName.Trim().StartsWith($contact.Trim(), [StringComparison]::OrdinalIgnoreCase)) {
         'FOUND'; exit 0
       }
     }
@@ -143,7 +143,7 @@ do {
   const encodedScript = Buffer.from(script, 'utf16le').toString('base64')
   const { stdout } = await execAsync(
     `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${encodedScript}`,
-    { timeout: 15_000, windowsHide: true },
+    { timeout: timeoutMs + 5000, windowsHide: true },
   )
   if (stdout.trim() === 'FOUND') return true
   if (stdout.trim() === 'NOT_FOUND') return false
@@ -316,8 +316,8 @@ export async function executeWhatsAppAppTool(args: Record<string, unknown>): Pro
     await keyboard.pressKey(Key.LeftControl, Key.N)
     await keyboard.releaseKey(Key.LeftControl, Key.N)
     let searchReady = false
-    for (let attempt = 0; attempt < 12; attempt++) {
-      await wait(500)
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await wait(250)
       if (await focusWhatsAppSearchField()) {
         searchReady = true
         break

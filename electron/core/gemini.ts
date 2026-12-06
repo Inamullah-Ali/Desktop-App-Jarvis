@@ -1,6 +1,11 @@
 import { nowMillis } from '../../lib/date'
 import { GoogleGenAI } from '@google/genai'
-import { getGeminiKey } from './configManager'
+import {
+  DEFAULT_GEMINI_MODEL,
+  getGeminiKey,
+  getGeminiApiConfigurationId,
+  sanitizeApiKeyText,
+} from './configManager'
 
 // ── Ladder Definitions ─────────────────────────────────────────────────────
 export const FAST = 'fast'
@@ -11,26 +16,26 @@ export const LIVE = 'live'
 // Model ladders — gemini.py se exactly copied
 const LADDERS: Record<string, string[]> = {
   [FAST]: [
+    DEFAULT_GEMINI_MODEL,
     'gemini-3.8-flash',
     'gemini-3.5-flash-lite',
     'gemini-3.5-flash',
-    'gemini-3.1-flash-lite',
     'gemini-3.6-flash',
     'gemini-2.5-flash',
   ],
   [SMART]: [
+    DEFAULT_GEMINI_MODEL,
     'gemini-3.8-flash',
     'gemini-3.1-pro-preview',
     'gemini-3.6-flash',
     'gemini-3.5-flash',
     'gemini-3-flash-preview',
-    'gemini-3.1-flash-lite',
     'gemini-2.5-flash',
   ],
   [SEARCH]: [
+    DEFAULT_GEMINI_MODEL,
     'gemini-3.8-flash',
     'gemini-3.5-flash-lite',
-    'gemini-3.1-flash-lite',
     'gemini-2.5-flash',
   ],
 }
@@ -48,14 +53,23 @@ const UNAVAILABLE_SECONDS = 30 * 60 // 30 min — 503/504
 
 const cooldown = new Map<string, number>()
 
+export function resetGeminiModelCooldowns(): void {
+  cooldown.clear()
+}
+
+function getCooldownKey(model: string): string {
+  return `${getGeminiApiConfigurationId() ?? 'unselected'}:${model}`
+}
+
 function cool(model: string, seconds: number = COOLDOWN_SECONDS): void {
-  cooldown.set(model, nowMillis() + seconds * 1000)
+  cooldown.set(getCooldownKey(model), nowMillis() + seconds * 1000)
 }
 
 function isCooling(model: string): boolean {
-  const until = cooldown.get(model)
+  const key = getCooldownKey(model)
+  const until = cooldown.get(key)
   if (until && nowMillis() < until) return true
-  cooldown.delete(model)
+  cooldown.delete(key)
   return false
 }
 
@@ -118,6 +132,19 @@ export function getClient(timeoutMs: number = DEFAULT_TIMEOUT_MS): GoogleGenAI {
   })
 }
 
+export async function testGeminiApiKey(apiKey: string): Promise<string> {
+  const client = new GoogleGenAI({
+    apiKey,
+    httpOptions: { timeout: Math.max(DEFAULT_TIMEOUT_MS, MIN_TIMEOUT_MS) },
+  })
+  const response = await client.models.generateContent({
+    model: DEFAULT_GEMINI_MODEL,
+    contents: 'Reply with exactly: OK',
+    config: { maxOutputTokens: 8 },
+  })
+  return response.text?.trim() || 'The API returned an empty response.'
+}
+
 // ── Reply Shape ────────────────────────────────────────────────────────────
 export interface GeminiReply {
   text: string
@@ -167,7 +194,7 @@ export async function callGemini(
       })
       return response
     } catch (e: any) {
-      const msg = String(e?.message || e)
+      const msg = sanitizeApiKeyText(e, resolvedKey)
       if (isQuotaError(msg)) {
         cool(model, COOLDOWN_SECONDS)
         console.log(`[Gemini] ${model}: out of quota — skipping 5 min`)

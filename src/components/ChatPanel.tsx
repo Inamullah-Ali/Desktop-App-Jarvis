@@ -1,5 +1,6 @@
 import { formatDateTime, nowMillis } from '../../lib/date'
 import { useState, useEffect, useRef, useCallback } from 'react'
+import InteractiveTerminal from './InteractiveTerminal'
 import './ChatPanel.css'
 
 interface ChatMessage {
@@ -18,6 +19,7 @@ interface DownloadProgress {
   cancellable?: boolean
   error?: string
   path?: string
+  title?: string
   totalMB?: string
   receivedMB?: string
   speedMB?: string | null
@@ -30,6 +32,38 @@ interface DesktopTaskProgress {
   status: 'started' | 'running' | 'step' | 'restored'
   toolName?: string
   message: string
+  request?: string
+  employeeDone?: boolean
+  employeeError?: boolean
+  codePreview?: {
+    filePath: string
+    content: string
+    truncated: boolean
+  }
+}
+
+interface EccLiveActivity {
+  taskId: string
+  request: string
+  message: string
+  isActive: boolean
+  isCancelling: boolean
+  isFailed: boolean
+  isCancelled: boolean
+  entries: Array<{ message: string; codePreview?: DesktopTaskProgress['codePreview'] }>
+  codePreview?: DesktopTaskProgress['codePreview']
+}
+
+interface AgentStateUpdate {
+  id: string
+  name: string
+  role: string
+  status: 'idle' | 'working' | 'cancelling' | 'done' | 'error' | 'cancelled'
+  currentTask: string | null
+  progress: number
+  taskId: string | null
+  message: string
+  updatedAt: number
 }
 
 type VisionSource = 'screen' | 'camera'
@@ -171,6 +205,13 @@ export default function ChatPanel() {
   const [userName, setUserName] = useState('')
   const [lastTools, setLastTools] = useState<string[]>([])
   const [desktopTaskProgress, setDesktopTaskProgress] = useState<DesktopTaskProgress[]>([])
+  const [elevationFailure, setElevationFailure] = useState<{ message: string; detail: string } | null>(null)
+  const [adminRestarting, setAdminRestarting] = useState(false)
+  const [adminRestartError, setAdminRestartError] = useState('')
+  const [aiTerminalVisible, setAiTerminalVisible] = useState(false)
+  const [aiTerminalError, setAiTerminalError] = useState('')
+  const [eccLiveActivity, setEccLiveActivity] = useState<EccLiveActivity | null>(null)
+  const [showEccDetails, setShowEccDetails] = useState(false)
   const [ttsEnabled, setTtsEnabled] = useState(false)
   const [speaking, setSpeaking] = useState(false)
   const [voiceChatStatus, setVoiceChatStatus] = useState<'idle' | 'connecting' | 'listening' | 'speaking' | 'fallback'>('idle')
@@ -224,10 +265,105 @@ export default function ChatPanel() {
   const screenCaptureActiveRef = useRef(false)
 
   useEffect(() => window.jarvis.onDesktopTaskProgress((progress) => {
-    setDesktopTaskProgress((current) =>
-      progress.status === 'started' ? [progress] : [...current, progress],
-    )
+    if (!progress.codePreview) {
+      setDesktopTaskProgress((current) =>
+        progress.status === 'started' ? [progress] : [...current, progress],
+      )
+    }
+    if (progress.toolName === 'delegate_to_ecc') {
+      setEccLiveActivity((current) => {
+        const sameTask = current?.taskId === progress.taskId
+        const codePreview = progress.codePreview ?? (sameTask ? current.codePreview : undefined)
+        const entries = [
+          ...(sameTask ? current.entries : []),
+          { message: progress.message, codePreview: progress.codePreview },
+        ].slice(-100)
+        return {
+          taskId: progress.taskId,
+          request: progress.request || (sameTask ? current.request : ''),
+          message: progress.message,
+          isActive: progress.employeeDone !== true,
+          isCancelling: false,
+          isFailed: progress.employeeError === true,
+          isCancelled: false,
+          entries,
+          codePreview,
+        }
+      })
+    }
   }), [])
+
+  useEffect(() => {
+    let active = true
+    void window.jarvis.getAiTerminalState()
+      .then((state) => {
+        if (!active) return
+        setAiTerminalVisible(state.visible)
+      })
+      .catch((error: unknown) => {
+        console.error('[AI terminal] Could not load terminal state:', error)
+      })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  useEffect(() => window.jarvis.onElevationFailure((failure) => {
+    setElevationFailure(failure)
+    setAdminRestartError('')
+  }), [])
+
+  useEffect(() => {
+    let latestUpdateAt = 0
+    let latestTaskId: string | null = null
+    const applyAgentState = (state: AgentStateUpdate) => {
+      if (state.id !== 'ecc' || !state.taskId || state.updatedAt < latestUpdateAt) return
+      const taskId = state.taskId
+      latestUpdateAt = state.updatedAt
+      latestTaskId = taskId
+      setEccLiveActivity((current) => {
+        const sameTask = current?.taskId === taskId
+        const message = state.status === 'working'
+          ? `${state.message} (${state.progress}%)`
+          : state.message
+        const entries = sameTask && current.entries[current.entries.length - 1]?.message === message
+          ? current.entries
+          : [...(sameTask ? current.entries : []), { message }].slice(-100)
+        return {
+          taskId,
+          request: state.currentTask || current?.request || '',
+          message,
+          isActive: state.status === 'working' || state.status === 'cancelling',
+          isCancelling: state.status === 'cancelling',
+          isFailed: state.status === 'error',
+          isCancelled: state.status === 'cancelled',
+          entries,
+          codePreview: sameTask ? current.codePreview : undefined,
+        }
+      })
+    }
+
+    const unsubscribeState = window.jarvis.onAgentStateUpdate(applyAgentState)
+    const unsubscribeCompletion = window.jarvis.onAgentTaskCompleted(({ state }) => applyAgentState(state))
+    const unsubscribeSystemEvent = window.jarvis.onSystemAgentCompleted((event) => {
+      if (event.agentId !== 'ecc') return
+      setEccLiveActivity((current) => {
+        if (!current || current.taskId !== latestTaskId) return current
+        return { ...current, message: event.message }
+      })
+    })
+    void window.jarvis.getAgentStates()
+      .then((states) => states.forEach(applyAgentState))
+      .catch((error: unknown) => {
+        console.error('[ECC] Could not load current agent states:', error)
+      })
+
+    return () => {
+      unsubscribeState()
+      unsubscribeCompletion()
+      unsubscribeSystemEvent()
+    }
+  }, [])
 
   const stopVisionCapture = useCallback(() => {
     visionRequestGenerationRef.current += 1
@@ -1015,11 +1151,56 @@ export default function ChatPanel() {
     }
   }
 
+  const restartAsAdministrator = async () => {
+    setAdminRestarting(true)
+    setAdminRestartError('')
+    try {
+      const result = await window.jarvis.restartAsAdministrator()
+      if (!result.ok) setAdminRestartError(result.error || 'Could not restart with administrator rights.')
+    } catch (error) {
+      setAdminRestartError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setAdminRestarting(false)
+    }
+  }
+
+  const toggleAiTerminal = async () => {
+    const nextVisible = !aiTerminalVisible
+    setAiTerminalError('')
+    try {
+      const state = await window.jarvis.toggleAiTerminal(nextVisible)
+      setAiTerminalVisible(state.visible)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      setAiTerminalError(message)
+      console.error('[AI terminal] Could not toggle terminal:', error)
+    }
+  }
+
+  const clearAiTerminal = async () => {
+    try {
+      await window.jarvis.clearAiTerminal()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      setAiTerminalError(message)
+      console.error('[AI terminal] Could not clear terminal:', error)
+    }
+  }
+
   return (
     <section className="chat-panel" aria-label="Chat">
       <header className="chat-header">
         <h2 className="chat-title">💬 Chat — {assistantName}</h2>
         <div className="chat-header-actions">
+          <button
+            type="button"
+            className={`chat-button${aiTerminalVisible ? ' chat-terminal-toggle is-active' : ''}`}
+            onClick={() => { void toggleAiTerminal() }}
+            aria-pressed={aiTerminalVisible}
+            title={aiTerminalVisible ? 'Hide AI Terminal' : 'Show AI Terminal'}
+          >
+            {aiTerminalVisible ? '▣ Hide AI Terminal' : '>_ Show AI Terminal'}
+          </button>
           
           {/* HISTORY BUTTON */}
           <button
@@ -1210,13 +1391,139 @@ export default function ChatPanel() {
         <div ref={bottomRef} />
       </div>
 
+      {elevationFailure && (
+        <div className="chat-elevation-failure" role="alert">
+          <div className="chat-elevation-message">
+            <strong>{elevationFailure.message}</strong>
+            <span>{elevationFailure.detail}</span>
+            {adminRestartError && <span className="chat-elevation-error">{adminRestartError}</span>}
+          </div>
+          <div className="chat-elevation-actions">
+            <button
+              type="button"
+              className="chat-button"
+              onClick={() => { void restartAsAdministrator() }}
+              disabled={adminRestarting}
+            >
+              {adminRestarting ? 'Restarting…' : 'Restart as Administrator'}
+            </button>
+            <button
+              type="button"
+              className="chat-button"
+              onClick={() => setElevationFailure(null)}
+              disabled={adminRestarting}
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      <section
+        className="chat-ai-terminal"
+        aria-label="AI command terminal"
+        hidden={!aiTerminalVisible}
+      >
+          <header className="chat-ai-terminal-header">
+            <strong>AI Terminal</strong>
+            <div className="chat-ai-terminal-actions">
+              <button type="button" className="chat-button" onClick={() => { void clearAiTerminal() }}>Clear</button>
+              <button type="button" className="chat-button" onClick={() => { void toggleAiTerminal() }}>Hide</button>
+            </div>
+          </header>
+          {aiTerminalError && <p className="chat-ai-terminal-error" role="alert">{aiTerminalError}</p>}
+          <InteractiveTerminal visible={aiTerminalVisible} />
+      </section>
+
+      {eccLiveActivity && (
+        <>
+          <button
+            type="button"
+            className="chat-ecc-live"
+            aria-label="Open ECC employee task details"
+            onClick={() => setShowEccDetails(true)}
+          >
+            <span className="chat-ecc-live-header">
+              <span className={`chat-ecc-live-indicator${eccLiveActivity.isActive ? ' is-active' : ''}${eccLiveActivity.isFailed ? ' is-failed' : ''}`} aria-hidden="true" />
+              <strong>ECC Software Employee</strong>
+              <span className="chat-ecc-live-status">
+                {eccLiveActivity.isActive
+                  ? eccLiveActivity.isCancelling
+                    ? 'Stopping'
+                    : 'Working'
+                  : eccLiveActivity.isFailed
+                    ? 'Failed'
+                    : eccLiveActivity.isCancelled
+                      ? 'Cancelled'
+                      : 'Complete'}
+              </span>
+            </span>
+            <span className="chat-ecc-live-message">{eccLiveActivity.message}</span>
+            {eccLiveActivity.codePreview && (
+              <span className="chat-ecc-live-file">{eccLiveActivity.codePreview.filePath}</span>
+            )}
+            <span className="chat-ecc-live-open-hint">Click to view task and live activity</span>
+          </button>
+          {showEccDetails && (
+            <div className="chat-ecc-details-backdrop" onMouseDown={(event) => {
+              if (event.target === event.currentTarget) setShowEccDetails(false)
+            }}>
+              <section className="chat-ecc-details" role="dialog" aria-modal="true" aria-labelledby="chat-ecc-details-title">
+                <header className="chat-ecc-details-header">
+                  <div>
+                    <h2 id="chat-ecc-details-title">ECC Software Employee</h2>
+                    <p className={eccLiveActivity.isFailed ? 'is-failed' : ''}>
+                      {eccLiveActivity.isActive
+                        ? eccLiveActivity.isCancelling
+                          ? 'Stopping your request'
+                          : 'Working on your request'
+                        : eccLiveActivity.isFailed
+                          ? 'Task failed'
+                          : eccLiveActivity.isCancelled
+                            ? 'Task cancelled'
+                            : 'Task finished'}
+                    </p>
+                  </div>
+                  <button type="button" className="chat-ecc-live-close" aria-label="Close ECC task details" onClick={() => setShowEccDetails(false)}>×</button>
+                </header>
+                <div className="chat-ecc-details-body">
+                  <section className="chat-ecc-request">
+                    <h3>Your request</h3>
+                    <p>{eccLiveActivity.request || 'The original request is not available.'}</p>
+                  </section>
+                  <section className="chat-ecc-timeline" aria-live="polite">
+                    <h3>Live work activity</h3>
+                    <ol>
+                      {eccLiveActivity.entries.map((entry, index) => (
+                        <li key={`${eccLiveActivity.taskId}-${index}`}>
+                          <span>{entry.message}</span>
+                          {entry.codePreview && (
+                            <div className="chat-ecc-code-preview">
+                              <div className="chat-ecc-live-file">{entry.codePreview.filePath}</div>
+                              <pre className="chat-ecc-live-code"><code>{entry.codePreview.content}</code></pre>
+                              {entry.codePreview.truncated && (
+                                <span className="chat-ecc-live-truncated">Preview limited to the first 4,000 characters</span>
+                              )}
+                            </div>
+                          )}
+                        </li>
+                      ))}
+                    </ol>
+                  </section>
+                </div>
+              </section>
+            </div>
+          )}
+        </>
+      )}
+
       {/* ✅ DOWNLOADS UI: Sirf Active Downloads */}
       {activeDownloads.length > 0 && (
         <div className="chat-downloads" aria-live="polite">
           {activeDownloads.map((download) => (
             <div key={download.id} className="chat-download">
               <span className="chat-download-label">
-                📥 Downloading: {download.percent ?? 0}% 
+                📥 {download.title || 'Downloading'}: {download.percent ?? 0}%
                 <span style={{ fontSize: '11px', color: '#91a0b4', marginLeft: '8px' }}>
                   ({download.receivedMB || '0'} MB / {download.totalMB || '?'} MB)
                   {download.speedMB && ` | ⚡ ${download.speedMB} MB/s`}

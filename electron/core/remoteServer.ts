@@ -223,11 +223,25 @@ let wss: WebSocketServer | null = null
 const activeWsClients = new Set<WebSocket>()
 
 export function startRemoteServer() {
+  if (wss) {
+    console.info('[Remote] Local WebSocket server has already been initialized.')
+    return
+  }
+
   console.log('[Remote] 🚀 Firebase Listener Started')
 
   // ✅ 1. Local WebSocket Server
   wss = new WebSocketServer({ port: 8080 })
-  console.log('[Remote] ⚡ Local WebSocket Server running on ws://0.0.0.0:8080')
+  wss.on('listening', () => {
+    console.log('[Remote] ⚡ Local WebSocket Server running on ws://0.0.0.0:8080')
+  })
+  wss.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EADDRINUSE') {
+      console.error('[Remote] Port 8080 is already in use. Remote control is unavailable until the other listener exits.')
+      return
+    }
+    console.error('[Remote] Local WebSocket server failed:', error)
+  })
 
   wss.on('connection', (ws) => {
     console.log('[Remote] 📱 Mobile connected via Local WebSocket')
@@ -349,19 +363,12 @@ async function executeCommand(cmdData: any, isLocal: boolean) {
 async function executeCommandNow(cmdData: any, isLocal: boolean) {
   try {
     const nut = await getNut()
-    const { mouse, keyboard, Point, Button, Key } = nut
+    const { mouse, Point, Button } = nut
 
     mouse.config.mouseSpeed = isLocal ? 6000 : 3000
     console.log(`[Remote] 🖱️ Executing: ${cmdData.type}`)
 
-    if (cmdData.type === 'mouse_move') {
-      const currentPos = await mouse.getPosition()
-      await mouse.setPosition(new Point(
-        currentPos.x + Math.round(cmdData.dx),
-        currentPos.y + Math.round(cmdData.dy)
-      ))
-    }
-    else if (cmdData.type === 'screen_control') {
+    if (cmdData.type === 'screen_control') {
       if (
         typeof cmdData.x !== 'number'
         || !Number.isFinite(cmdData.x)
@@ -418,28 +425,8 @@ async function executeCommandNow(cmdData: any, isLocal: boolean) {
         throw new Error(`Unsupported screen control action: ${String(cmdData.action)}`)
       }
     }
-    else if (cmdData.type === 'click') {
-      const btn = cmdData.button === 'right' ? Button.RIGHT
-        : (cmdData.button === 'middle' ? Button.MIDDLE : Button.LEFT)
-      await mouse.click(btn)
-    }
-    else if (cmdData.type === 'mouse_down') {
-      await mouse.pressButton(Button.LEFT)
-    }
-    else if (cmdData.type === 'mouse_up') {
-      await mouse.releaseButton(Button.LEFT)
-    }
-    else if (cmdData.type === 'scroll') {
-      if (cmdData.dy > 0) await mouse.scrollDown(cmdData.dy)
-      else await mouse.scrollUp(Math.abs(cmdData.dy))
-    }
-    else if (cmdData.type === 'type') {
-      await keyboard.type(cmdData.text)
-    }
-    else if (cmdData.type === 'key') {
-      if (cmdData.key === 'ENTER') await keyboard.pressKey(Key.Enter)
-      else if (cmdData.key === 'ESC') await keyboard.pressKey(Key.Escape)
-      else if (cmdData.key === 'TAB') await keyboard.pressKey(Key.Tab)
+    else {
+      throw new Error(`Unsupported remote control command: ${String(cmdData.type)}`)
     }
   } catch (err: any) {
     console.error('[Remote] Command execution failed:', err?.message || err)

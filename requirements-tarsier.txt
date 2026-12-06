@@ -1,0 +1,3 @@
+tarsier-ai>=0.6.0,<0.7.0
+# Tarsier 0.6 uses FastMCP, which was removed in MCP 2.x.
+mcp>=1.27.0,<2.0.0

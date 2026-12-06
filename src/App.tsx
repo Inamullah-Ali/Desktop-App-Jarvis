@@ -1,7 +1,7 @@
 // src/App.tsx
 import { nowMillis } from '../lib/date'
-import { useEffect, useRef, useState } from 'react'
-import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom'
+import { useEffect, useRef, useState, type RefObject } from 'react'
+import { HashRouter as Router, Routes, Route, Navigate } from 'react-router-dom'
 import LoginPage from './pages/login/loginpage'
 import SignupPage from './pages/login/signuppage'
 import Dashboard from './pages/dashboard'
@@ -451,8 +451,8 @@ function App() {
   if (!hydrated) return <div style={{ color: '#fff', textAlign: 'center', marginTop: 50 }}>Loading...</div>
 
   return (
-    <>
-      <Router>
+    <Router>
+      <>
         <Routes>
           <Route path="/" element={<Navigate to="/dashboard" replace />} />
           <Route element={<UnprotectedRoutes />}>
@@ -463,32 +463,50 @@ function App() {
             <Route path="/dashboard" element={<Dashboard />} />
           </Route>
         </Routes>
-      </Router>
-      {isLoggedIn && (
-        <aside className={`screen-share-status screen-share-status--${screenShareStatus.state}`} role="status" aria-live="polite">
-          <div className="screen-share-status__heading">
-            <span className="screen-share-status__indicator" />
-            <strong>
-              {screenShareStatus.state === 'sharing'
-                ? 'Screen sharing'
-                : screenShareStatus.state === 'error'
-                  ? 'Share issue'
-                  : screenShareStatus.state === 'preparing'
-                    ? 'Starting share'
-                    : screenShareStatus.state === 'connecting'
-                      ? 'Connecting'
-                      : 'Screen share'}
-            </strong>
-          </div>
-          {screenShareStream ? (
-            <video ref={screenPreviewRef} className="screen-share-status__preview" muted autoPlay playsInline />
-          ) : (
-            <div className="screen-share-status__placeholder">Desktop preview appears when a request arrives</div>
-          )}
-          <span className="screen-share-status__message">{screenShareStatus.message}</span>
-        </aside>
+        {isLoggedIn && (
+          <ScreenShareStatus
+            status={screenShareStatus}
+            stream={screenShareStream}
+            previewRef={screenPreviewRef}
+          />
+        )}
+      </>
+    </Router>
+  )
+}
+
+function ScreenShareStatus({
+  status,
+  stream,
+  previewRef,
+}: {
+  status: { state: string; message: string }
+  stream: MediaStream | null
+  previewRef: RefObject<HTMLVideoElement>
+}) {
+  return (
+    <aside className={`screen-share-status screen-share-status--${status.state}`} role="status" aria-live="polite">
+      <div className="screen-share-status__heading">
+        <span className="screen-share-status__indicator" />
+        <strong>
+          {status.state === 'sharing'
+            ? 'Screen sharing'
+            : status.state === 'error'
+              ? 'Share issue'
+              : status.state === 'preparing'
+                ? 'Starting share'
+                : status.state === 'connecting'
+                  ? 'Connecting'
+                  : 'Screen share'}
+        </strong>
+      </div>
+      {stream ? (
+        <video ref={previewRef} className="screen-share-status__preview" muted autoPlay playsInline />
+      ) : (
+        <div className="screen-share-status__placeholder">Desktop preview appears when a request arrives</div>
       )}
-    </>
+      <span className="screen-share-status__message">{status.message}</span>
+    </aside>
   )
 }
 

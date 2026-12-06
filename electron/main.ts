@@ -1,23 +1,49 @@
 import { firestoreServerTimestamp, formatDateTime, nowDate, nowMillis } from '../lib/date'
-import { app, BrowserWindow, dialog, ipcMain, session, desktopCapturer, screen, shell, type WebContents } from 'electron'
-import { execFile, spawn } from 'node:child_process'
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  session,
+  desktopCapturer,
+  screen,
+  shell,
+  Menu,
+  Tray,
+  nativeImage,
+  type WebContents,
+} from 'electron'
+import { spawn } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
 import path from 'node:path'
 import { chatSession, executeToolWithProgress, type DesktopTaskProgress } from './core/chatSession'
-import { isJarvisMinimizedByRequest } from './core/windowState'
+import {
+  agentManager,
+  type AgentState,
+  type AgentTaskCompletion,
+} from './core/agentManager'
 import { geminiAudioToTextStream } from './core/geminiAudio'
 import {
   sendGeminiLiveMicrophoneAudio,
   sendGeminiLiveVisionFrame,
   resolveGeminiLiveVisionRequest,
+  notifyGeminiLiveOfAgentCompletion,
   setGeminiLiveVisionPermission,
   startGeminiLiveVoiceChat,
   stopGeminiLiveVoiceChat,
 } from './core/geminiLive'
+import type { VoiceChatEvent } from './core/geminiLive'
+import {
+  sendOpenAILiveMicrophoneAudio,
+  sendOpenAILiveVisionFrame,
+  resolveOpenAILiveVisionRequest,
+  setOpenAILiveVisionPermission,
+  startOpenAILiveVoiceChat,
+  stopOpenAILiveVoiceChat,
+} from './core/openaiLive'
 import { geminiTextToSpeech } from './core/tts'
 import { startSystemMonitor } from './actions/systemMonitor'
 import {
@@ -25,6 +51,17 @@ import {
   getCommandPrefix, saveCommandPrefix,
   getVoiceProfile, saveVoiceProfile,
   setConfigAccount,
+  getConfigAccountUserId,
+  addGeminiApiConfiguration,
+  activateGeminiApiConfiguration,
+  classifyGeminiApiError,
+  getGeminiApiConfigurationKey,
+  hasOpenAIApiKey,
+  listGeminiApiConfigurations,
+  removeGeminiApiConfiguration,
+  sanitizeApiKeyText,
+  updateGeminiApiConfiguration,
+  updateGeminiApiConfigurationTest,
 } from './core/configManager'
 import { setRemoteControlUser, startRemoteServer } from './core/remoteServer'
 import { saveDownloadHistory, loadDownloadHistory, setDownloadHistoryAccount } from './core/downloadHistory'
@@ -37,10 +74,10 @@ import dotenv from 'dotenv'
 dotenv.config({ path: path.resolve(process.cwd(), '.env') })
 
 // ── Core modules ──────────────────────────────────────────────────────────
-import { geminiText, geminiJson, FAST } from './core/gemini'
+import { geminiText, geminiJson, testGeminiApiKey, resetGeminiModelCooldowns, FAST } from './core/gemini'
 import { callLlm, callLlmText, getLlmProvider } from './core/llmClient'
 import {
-  getGeminiKey, saveApiKeys, isConfigured,
+  saveApiKeys, getOpenAIKey, saveOpenAIKey, getChatProvider, isConfigured,
   getAssistantName, getUserName, saveAssistantConfig,
   getVoice, saveVoice, AVAILABLE_VOICES,
 } from './core/configManager'
@@ -56,8 +93,19 @@ import {
   mergeMemory,
 } from './memory/memoryManager'
 import { setReminderAccount } from './actions/reminder'
+import { getSoxExecutablePath } from './core/pathManager'
+import { stopTarsierMcp } from './actions/tarsier'
+import { clearAiTerminal, getAiTerminalState, setAiTerminalVisible } from './core/aiTerminal'
+import { executeCommand } from './core/commandRunner'
+import { getAutoStartSettings, setAutoStartEnabled } from './core/autoStart'
+import {
+  resizeInteractiveTerminal,
+  startInteractiveTerminal,
+  stopInteractiveTerminal,
+  writeInteractiveTerminal,
+} from './core/interactiveTerminal'
 
-import { doc, setDoc, getDoc } from 'firebase/firestore'
+import { arrayUnion, doc, setDoc, getDoc } from 'firebase/firestore'
 import { db } from './core/firebase'
 import { networkInterfaces } from 'node:os'
 
@@ -71,12 +119,6 @@ const pendingChatAcknowledgments = new Map<string, {
   timeout: NodeJS.Timeout
 }>()
 const selectedScreenSources = new Map<number, string>()
-const execFileAsync = promisify(execFile)
-
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
 async function syncAccountMemoryToFirestore(userId: string): Promise<void> {
   const memory = loadMemoryForSync()
   await setDoc(doc(db, 'brains', userId), {
@@ -93,46 +135,17 @@ interface DesktopTaskLifecycle {
 function createDesktopTaskLifecycle(sender: WebContents): DesktopTaskLifecycle {
   let taskId = ''
   let taskStarted = false
-  let wasMaximized = false
-  let taskWindow: BrowserWindow | null = null
-  let lifecyclePromise: Promise<void> | null = null
-
-  const start = async () => {
-    taskId = randomUUID()
-    taskWindow = win && !win.isDestroyed() ? win : null
-    if (!taskWindow) throw new Error('Jarvice window is unavailable for desktop automation.')
-
-    wasMaximized = taskWindow.isMaximized()
-    const script = "$ErrorActionPreference = 'Stop'; (New-Object -ComObject Shell.Application).MinimizeAll(); 'MINIMIZED'"
-    const encodedScript = Buffer.from(script, 'utf16le').toString('base64')
-    const { stdout } = await execFileAsync(
-      'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedScript],
-      { timeout: 10_000, windowsHide: true },
-    )
-    if (stdout.trim() !== 'MINIMIZED') throw new Error('Windows did not confirm minimizing the open windows.')
-
-    if (!taskWindow.isDestroyed() && !taskWindow.isMinimized()) taskWindow.minimize()
-    taskStarted = true
-    if (!sender.isDestroyed()) {
-      sender.send('desktop-task:progress', {
-        taskId,
-        status: 'started',
-        message: 'Open windows minimized. Desktop task shuru ho raha hai.',
-      })
-    }
-    await wait(1000)
-  }
 
   const reportProgress = async (progress: DesktopTaskProgress) => {
-    if (lifecyclePromise) await lifecyclePromise
     if (!taskStarted) {
-      const starting = start()
-      lifecyclePromise = starting
-      try {
-        await starting
-      } finally {
-        lifecyclePromise = null
+      taskId = randomUUID()
+      taskStarted = true
+      if (!sender.isDestroyed()) {
+        sender.send('desktop-task:progress', {
+          taskId,
+          status: 'started',
+          message: 'Desktop task shuru ho raha hai.',
+        })
       }
     }
 
@@ -140,38 +153,16 @@ function createDesktopTaskLifecycle(sender: WebContents): DesktopTaskLifecycle {
   }
 
   const finish = async () => {
-    if (lifecyclePromise) await lifecyclePromise
     if (!taskStarted) return
-
-    const finishing = (async () => {
-      await wait(1000)
-      if (taskWindow && !taskWindow.isDestroyed() && !isJarvisMinimizedByRequest()) {
-        taskWindow.restore()
-        if (!wasMaximized) taskWindow.maximize()
-        taskWindow.focus()
-      }
-      if (!sender.isDestroyed() && !isJarvisMinimizedByRequest()) {
-        sender.send('desktop-task:progress', {
-          taskId,
-          status: 'restored',
-          message: 'Desktop task mukammal. Jarvice window wapas aa gayi.',
-        })
-      } else if (!sender.isDestroyed()) {
-        sender.send('desktop-task:progress', {
-          taskId,
-          status: 'step',
-          message: 'Jarvice minimized rahegi jab tak aap maximize na kahein.',
-        })
-      }
-      taskStarted = false
-      taskWindow = null
-    })()
-    lifecyclePromise = finishing
-    try {
-      await finishing
-    } finally {
-      lifecyclePromise = null
+    if (!sender.isDestroyed()) {
+      sender.send('desktop-task:progress', {
+        taskId,
+        status: 'step',
+        message: 'Desktop task mukammal.',
+      })
     }
+    taskStarted = false
+    taskId = ''
   }
 
   return { reportProgress, finish }
@@ -210,6 +201,8 @@ let allowQuitAfterOfflineSync = false
 
 app.on('before-quit', (event) => {
   stopGeminiLiveVoiceChat()
+  stopTarsierMcp()
+  stopInteractiveTerminal()
   if (allowQuitAfterOfflineSync || !setCurrentDeviceOffline) return
 
   event.preventDefault()
@@ -263,7 +256,12 @@ function setOnlineStatus(userId: string, controlToken: string) {
         localIps: [],
         localControlToken: null,
         lastSeen: firestoreServerTimestamp(),
-        platform: 'desktop'
+        platform: 'desktop',
+        platforms: arrayUnion('desktop'),
+        desktop: {
+          status: 'offline',
+          lastSeen: firestoreServerTimestamp(),
+        },
       }, { merge: true })
       activeDesktopUserId = null
       setCurrentDeviceOffline = null
@@ -286,7 +284,14 @@ function setOnlineStatus(userId: string, controlToken: string) {
     localIps: getLocalIPv4Addresses(),
     localControlToken: controlToken,
     lastSeen: firestoreServerTimestamp(),
-    platform: 'desktop'
+    platform: 'desktop',
+    platforms: arrayUnion('desktop'),
+    desktop: {
+      status: 'online',
+      localIps: getLocalIPv4Addresses(),
+      localControlToken: controlToken,
+      lastSeen: firestoreServerTimestamp(),
+    },
   }, { merge: true })
 
   setCurrentDeviceOffline = setOffline
@@ -325,6 +330,54 @@ process.env.VITE_PUBLIC = VITE_DEV_SERVER_URL
   : RENDERER_DIST
 
 let win: BrowserWindow | null
+let tray: Tray | null = null
+const isStartup = process.argv.includes('--startup')
+
+const hasSingleInstanceLock = app.requestSingleInstanceLock()
+if (!hasSingleInstanceLock) {
+  console.warn('[Main] Another Jarvice instance is already running; closing this instance.')
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (!win || win.isDestroyed()) return
+    if (win.isMinimized()) win.restore()
+    win.show()
+    win.focus()
+  })
+}
+
+agentManager.on('state-update', (state: AgentState) => {
+  const accountId = agentManager.getAgentAccountId(state.id)
+  if (accountId && accountId !== getConfigAccountUserId()) return
+  if (win && !win.isDestroyed()) win.webContents.send('agent:state-update', state)
+})
+
+agentManager.on('task-completed', (completion: AgentTaskCompletion) => {
+  if (
+    completion.accountId
+    && completion.accountId !== getConfigAccountUserId()
+  ) return
+  if (!win || win.isDestroyed()) return
+  const { accountId, ...publicCompletion } = completion
+  win.webContents.send('agent:task-completed', publicCompletion)
+  win.webContents.send('system:agent-completed', {
+    agentId: completion.state.id,
+    name: completion.state.name,
+    status: completion.state.status,
+    message: completion.state.status === 'cancelled'
+      ? `${completion.state.name} background task was cancelled.`
+      : completion.error ?? `${completion.state.name} finished its background task.`,
+  })
+  if (
+    completion.state.id === 'ecc'
+    && accountId
+    && accountId === getConfigAccountUserId()
+  ) {
+    notifyGeminiLiveOfAgentCompletion(
+      `${completion.state.name} background coding task ${completion.state.status}. Call get_ecc_task_status and accurately tell the user the current result. Do not start or restart the task.`,
+    )
+  }
+})
 
 async function openGoogleSignInUrl(url: string): Promise<void> {
   if (process.platform === 'win32') {
@@ -493,9 +546,46 @@ async function signInWithGoogleInSystemBrowser(clientId: string): Promise<{ acce
   }
 }
 
-function createWindow() {
+function showMainWindow() {
+  if (!win || win.isDestroyed()) {
+    createWindow(true)
+    return
+  }
+  if (win.isMinimized()) win.restore()
+  win.show()
+  win.focus()
+}
+
+function createTray(): boolean {
+  if (tray) return true
+  try {
+    const iconPath = path.join(RENDERER_DIST, 'electron-vite.svg')
+    let icon = nativeImage.createFromPath(iconPath)
+    if (icon.isEmpty()) {
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" rx="8" fill="#287c65"/><text x="16" y="23" text-anchor="middle" font-family="Arial" font-size="21" font-weight="bold" fill="#fff">J</text></svg>'
+      icon = nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`)
+    }
+    if (icon.isEmpty()) throw new Error('No usable system-tray icon is available.')
+    tray = new Tray(icon.resize({ width: 16, height: 16 }))
+    tray.setToolTip('Jarvis')
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: 'Show Jarvis', click: showMainWindow },
+      { type: 'separator' },
+      { label: 'Quit Jarvis', click: () => app.quit() },
+    ]))
+    tray.on('double-click', showMainWindow)
+    return true
+  } catch (error) {
+    console.error('[Main] Could not create the startup tray icon:', error)
+    tray = null
+    return false
+  }
+}
+
+function createWindow(showWindow = true) {
   win = new BrowserWindow({
     icon: path.join(process.env.VITE_PUBLIC || '', 'electron-vite.svg'),
+    show: showWindow,
     webPreferences: {
       preload: path.join(process.env.APP_ROOT, 'electron', 'preload.cjs'),
       contextIsolation: true,
@@ -507,10 +597,11 @@ function createWindow() {
     win?.webContents.send('main-process-message', formatDateTime(nowDate(), 'Pp'))
   })
 
+  const initialRoute = '/'
   if (VITE_DEV_SERVER_URL) {
-    win.loadURL(VITE_DEV_SERVER_URL)
+    win.loadURL(`${VITE_DEV_SERVER_URL}#${initialRoute}`)
   } else {
-    win.loadFile(path.join(RENDERER_DIST, 'index.html'))
+    win.loadFile(path.join(RENDERER_DIST, 'index.html'), { hash: initialRoute })
   }
 }
 
@@ -605,7 +696,124 @@ async function captureSelectedScreen(contents: WebContents): Promise<string> {
   throw new Error('The selected screen could not be compressed to a safe frame size.')
 }
 
+function quotePowerShell(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`
+}
+
+function restartAsAdministrator(): Promise<{ ok: boolean; error?: string }> {
+  if (process.platform !== 'win32') {
+    return Promise.resolve({ ok: false, error: 'Restarting with administrator rights is supported on Windows only.' })
+  }
+
+  const executable = quotePowerShell(process.execPath)
+  const args = (app.isPackaged ? [] : process.argv.slice(1)).map(quotePowerShell).join(', ')
+  const script = `
+$ErrorActionPreference = 'Stop'
+try {
+  $executable = ${executable}
+  $arguments = @(${args})
+  $argumentLine = ($arguments | ForEach-Object { '"' + $_.Replace('"', '\\"') + '"' }) -join ' '
+  $started = Start-Process -FilePath $executable -ArgumentList $argumentLine -Verb RunAs -PassThru
+  if (-not $started) { throw 'Windows did not start the elevated application.' }
+  [Console]::Out.WriteLine($started.Id)
+} catch {
+  [Console]::Error.WriteLine([string]$_.Exception.Message)
+  exit 1
+}
+`
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  return executeCommand(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+    {
+      timeoutMs: 30_000,
+      displayCommand: 'Start-Process powershell.exe -Verb RunAs (restart Jarvice as administrator)',
+    },
+  ).then((result) => {
+    if (result.code === 0 && result.stdout.trim()) return { ok: true }
+    return {
+      ok: false,
+      error: result.stderr.trim() || `Windows could not restart Jarvice as administrator (exit code ${result.code}).`,
+    }
+  }).catch((error: unknown) => ({
+    ok: false,
+    error: error instanceof Error ? error.message : String(error),
+  }))
+}
+
 function registerIpcHandlers() {
+  ipcMain.handle('toggle-ai-terminal', (event, visible: unknown) => {
+    if (event.sender !== win?.webContents || typeof visible !== 'boolean') {
+      throw new Error('Unauthorized AI terminal toggle request.')
+    }
+    return setAiTerminalVisible(visible)
+  })
+
+  ipcMain.handle('start-terminal', (event, cols: unknown, rows: unknown) => {
+    if (event.sender !== win?.webContents) throw new Error('Unauthorized terminal start request.')
+    if (typeof cols !== 'number' || typeof rows !== 'number') throw new Error('Terminal dimensions are required.')
+    return startInteractiveTerminal(cols, rows)
+  })
+
+  ipcMain.on('terminal.keystroke', (event, data: unknown) => {
+    if (event.sender !== win?.webContents) {
+      console.error('[Terminal] Rejected keystroke from an untrusted renderer.')
+      return
+    }
+    try {
+      writeInteractiveTerminal(data)
+    } catch (error) {
+      console.error('[Terminal] Could not write terminal input:', error)
+    }
+  })
+
+  ipcMain.handle('terminal.resize', (event, cols: unknown, rows: unknown) => {
+    if (event.sender !== win?.webContents) throw new Error('Unauthorized terminal resize request.')
+    if (typeof cols !== 'number' || typeof rows !== 'number') throw new Error('Terminal dimensions are required.')
+    resizeInteractiveTerminal(cols, rows)
+  })
+
+  ipcMain.handle('autostart:get', (event) => {
+    if (event.sender !== win?.webContents) throw new Error('Unauthorized auto-start status request.')
+    return getAutoStartSettings()
+  })
+
+  ipcMain.handle('autostart:set', (event, enabled: unknown) => {
+    if (event.sender !== win?.webContents || typeof enabled !== 'boolean') {
+      throw new Error('Unauthorized or invalid auto-start setting request.')
+    }
+    return setAutoStartEnabled(enabled)
+  })
+
+  ipcMain.handle('ai-terminal:get-state', (event) => {
+    if (event.sender !== win?.webContents) throw new Error('Unauthorized AI terminal state request.')
+    return getAiTerminalState()
+  })
+
+  ipcMain.handle('ai-terminal:clear', (event) => {
+    if (event.sender !== win?.webContents) throw new Error('Unauthorized AI terminal clear request.')
+    clearAiTerminal()
+  })
+
+  ipcMain.handle('app:restart-as-administrator', async (event) => {
+    if (event.sender !== win?.webContents) throw new Error('Unauthorized administrator restart request.')
+    const result = await restartAsAdministrator()
+    if (result.ok) {
+      setTimeout(() => app.quit(), 250)
+    }
+    return result
+  })
+
+  ipcMain.handle('agent:get-states', (event) => {
+    if (event.sender !== win?.webContents) throw new Error('Unauthorized agent-state request.')
+    return agentManager.getAgentStates(getConfigAccountUserId())
+  })
+
+  ipcMain.handle('setup:check', (event) => {
+    if (event.sender !== win?.webContents) throw new Error('Unauthorized setup request.')
+    return true
+  })
+
   ipcMain.on('chat:acknowledgment-played', (event, id: unknown) => {
     if (typeof id !== 'string') return
     const pending = pendingChatAcknowledgments.get(id)
@@ -627,8 +835,76 @@ function registerIpcHandlers() {
   })
 
   ipcMain.handle('config:is-configured', () => isConfigured())
-  ipcMain.handle('config:get-key', () => getGeminiKey())
-  ipcMain.handle('config:save-key', (_e, key: string) => { saveApiKeys(key); return true })
+  ipcMain.handle('config:save-key', (_e, key: string) => {
+    saveApiKeys(key)
+    resetGeminiModelCooldowns()
+    stopGeminiLiveVoiceChat()
+    stopOpenAILiveVoiceChat()
+    return true
+  })
+  ipcMain.handle('config:save-openai-key', (_e, key: string) => {
+    saveOpenAIKey(key)
+    stopGeminiLiveVoiceChat()
+    stopOpenAILiveVoiceChat()
+    return true
+  })
+  ipcMain.handle('config:openai-configured', () => hasOpenAIApiKey())
+  ipcMain.handle('config:gemini-list', () => listGeminiApiConfigurations())
+  ipcMain.handle('config:gemini-add', (_event, input: {
+    apiKey: string
+    label: string
+    accountLabel?: string
+    projectLabel?: string
+  }) => addGeminiApiConfiguration(input))
+  ipcMain.handle('config:gemini-update', (_event, input: {
+    id: string
+    apiKey?: string
+    label: string
+    accountLabel?: string
+    projectLabel?: string
+  }) => {
+    const updated = updateGeminiApiConfiguration(input)
+    if (updated.active) {
+      resetGeminiModelCooldowns()
+      stopGeminiLiveVoiceChat()
+      stopOpenAILiveVoiceChat()
+    }
+    return updated
+  })
+  ipcMain.handle('config:gemini-test', async (_event, id: string) => {
+    const exists = listGeminiApiConfigurations().some((configuration) => configuration.id === id)
+    if (!exists) return { ok: false, status: 'error' as const, error: 'Gemini API configuration was not found.' }
+    let apiKey: string | null = null
+    try {
+      apiKey = getGeminiApiConfigurationKey(id)
+      if (!apiKey) throw new Error('Gemini API configuration was not found.')
+      const reply = await testGeminiApiKey(apiKey)
+      updateGeminiApiConfigurationTest(id, 'connected')
+      return { ok: true, status: 'connected' as const, reply }
+    } catch (error) {
+      const result = classifyGeminiApiError(error, apiKey ?? undefined)
+      updateGeminiApiConfigurationTest(id, result.status, result.message, apiKey ?? undefined)
+      return { ok: false, status: result.status, error: result.message }
+    }
+  })
+  ipcMain.handle('config:gemini-activate', (_event, id: string) => {
+    const activated = activateGeminiApiConfiguration(id)
+    resetGeminiModelCooldowns()
+    stopGeminiLiveVoiceChat()
+    stopOpenAILiveVoiceChat()
+    return activated
+  })
+  ipcMain.handle('config:gemini-remove', (_event, id: string) => {
+    const wasActive = listGeminiApiConfigurations().some((configuration) => configuration.id === id && configuration.active)
+    removeGeminiApiConfiguration(id)
+    if (wasActive) {
+      resetGeminiModelCooldowns()
+      stopGeminiLiveVoiceChat()
+      stopOpenAILiveVoiceChat()
+    }
+    return true
+  })
+  ipcMain.handle('config:get-chat-provider', () => getChatProvider())
   ipcMain.handle('config:get-assistant-name', () => getAssistantName())
   ipcMain.handle('config:get-user-name', () => getUserName())
   ipcMain.handle('config:save-assistant', (_e, a: string, u: string) => { saveAssistantConfig(a, u); return true })
@@ -704,24 +980,36 @@ function registerIpcHandlers() {
     try {
       await chatSession.waitForAccountRestore()
       if (!chatSession.hasActiveAccount()) throw new Error('Log in before starting Live Chat.')
-      await startGeminiLiveVoiceChat((voiceEvent) => {
+      const emit = (voiceEvent: VoiceChatEvent) => {
         if (!event.sender.isDestroyed()) event.sender.send('chat:voice-event', voiceEvent)
-      }, (toolName, args, userMessage) =>
+      }
+      const executeLiveTool = (toolName: string, args: Record<string, unknown>, userMessage: string) =>
         executeToolWithProgress(
           toolName,
           args,
           userMessage,
           desktopTaskLifecycle.reportProgress,
-        ), desktopTaskLifecycle.finish)
+        )
+      const provider = getChatProvider()
+      if (provider === 'openai') {
+        const key = getOpenAIKey()
+        if (!key) throw new Error('No OpenAI API key configured.')
+        await startOpenAILiveVoiceChat(key, emit, executeLiveTool, desktopTaskLifecycle.finish)
+      } else if (provider === 'gemini') {
+        await startGeminiLiveVoiceChat(emit, executeLiveTool, desktopTaskLifecycle.finish)
+      } else {
+        throw new Error('Save a Gemini or OpenAI API key before starting Live Chat.')
+      }
       return { ok: true }
     } catch (error) {
       await desktopTaskLifecycle.finish()
-      const message = error instanceof Error ? error.message : String(error)
+      const message = sanitizeApiKeyText(error)
       return { ok: false, error: message }
     }
   })
   ipcMain.handle('chat:stop-voice', () => {
     stopGeminiLiveVoiceChat()
+    stopOpenAILiveVoiceChat()
     return { ok: true }
   })
   ipcMain.handle('chat:set-vision-permission', (event, source: unknown, enabled: unknown) => {
@@ -730,6 +1018,7 @@ function registerIpcHandlers() {
       throw new Error('Invalid vision permission.')
     }
     setGeminiLiveVisionPermission(source, enabled)
+    setOpenAILiveVisionPermission(source, enabled)
   })
   ipcMain.handle('chat:vision-response', (event, requestId: unknown, source: unknown, frames: unknown, error: unknown) => {
     if (
@@ -744,42 +1033,51 @@ function registerIpcHandlers() {
       throw new Error('Invalid vision response.')
     }
     if (typeof error === 'string' && error.trim()) {
-      return resolveGeminiLiveVisionRequest(requestId, source, { error: error.slice(0, 500) })
+      const result = { error: error.slice(0, 500) }
+      return resolveGeminiLiveVisionRequest(requestId, source, result)
+        || resolveOpenAILiveVisionRequest(requestId, source, result)
     }
     if (!Array.isArray(frames) || frames.length < 1 || frames.length > 5) {
       throw new Error('Vision response must contain between 1 and 5 frames.')
     }
     const validatedFrames = frames.map((data) => parseVisionFrame(source, data).data)
-    return resolveGeminiLiveVisionRequest(requestId, source, { frames: validatedFrames })
+    const result = { frames: validatedFrames }
+    return resolveGeminiLiveVisionRequest(requestId, source, result)
+      || resolveOpenAILiveVisionRequest(requestId, source, result)
   })
   ipcMain.on('chat:voice-audio', (_event, audio: ArrayBuffer) => {
-    if (audio instanceof ArrayBuffer) sendGeminiLiveMicrophoneAudio(Buffer.from(audio))
+    if (audio instanceof ArrayBuffer) {
+      const pcmAudio = Buffer.from(audio)
+      sendGeminiLiveMicrophoneAudio(pcmAudio)
+      sendOpenAILiveMicrophoneAudio(pcmAudio)
+    }
   })
   ipcMain.handle('chat:vision-frame', (event, source: unknown, data: unknown) => {
     if (event.sender !== win?.webContents) throw new Error('Unauthorized vision frame request.')
     const frame = parseVisionFrame(source, data)
-    sendGeminiLiveVisionFrame(frame.source, frame.data)
+    if (getChatProvider() === 'openai') sendOpenAILiveVisionFrame(frame.source, frame.data)
+    else sendGeminiLiveVisionFrame(frame.source, frame.data)
   })
 
   ipcMain.handle('audio:to-text-stream', async (event, base64Audio, mimeType) => {
     try {
       const reply = await geminiAudioToTextStream(base64Audio, mimeType, (chunk) => { event.sender.send('audio:chunk', chunk) })
       return { ok: true, reply }
-    } catch (e: any) { return { ok: false, error: e?.message || String(e) } }
+    } catch (e: unknown) { return { ok: false, error: sanitizeApiKeyText(e) } }
   })
 
   ipcMain.handle('tts:speak', async (_e, text: string, voice?: string) => {
     try {
       const audioBase64 = await geminiTextToSpeech(text, voice)
       return { ok: true, audioBase64 }
-    } catch (e: any) { return { ok: false, error: e?.message || String(e) } }
+    } catch (e: unknown) { return { ok: false, error: sanitizeApiKeyText(e) } }
   })
 
   ipcMain.handle('gemini:text', async (_e, contents: any, tier: string = FAST) => await geminiText(contents, tier))
   ipcMain.handle('gemini:json', async (_e, contents: any, tier: string = FAST) => await geminiJson(contents, tier))
   ipcMain.handle('gemini:test', async () => {
     try { const reply = await geminiText('Reply with exactly: Hello from Gemini', FAST); return { ok: true, reply } }
-    catch (e: any) { return { ok: false, error: e?.message || String(e) } }
+    catch (e: any) { return { ok: false, error: classifyGeminiApiError(e).message } }
   })
 
   ipcMain.handle('llm:provider', () => getLlmProvider())
@@ -851,6 +1149,7 @@ function registerIpcHandlers() {
   ipcMain.handle('user:logged-in', async (event, userId: string) => {
     const restoreVersion = ++accountRestoreVersion
     const nextUserId = typeof userId === 'string' && userId ? userId : null
+    const previousUserId = activeDesktopUserId
     if (activeDesktopUserId && activeDesktopUserId !== nextUserId) {
       try {
         await setCurrentDeviceOffline?.()
@@ -860,8 +1159,9 @@ function registerIpcHandlers() {
     }
     if (restoreVersion !== accountRestoreVersion) return true
 
-    if (!nextUserId) {
+    if (!nextUserId || previousUserId !== nextUserId) {
       stopGeminiLiveVoiceChat()
+      stopOpenAILiveVoiceChat()
     }
     chatSession.setAccount(nextUserId)
     setConfigAccount(nextUserId)
@@ -944,11 +1244,14 @@ app.on('window-all-closed', () => {
 
 app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) {
-    createWindow()
+    createWindow(true)
   }
 })
 
 app.whenReady().then(() => {
+  if (!hasSingleInstanceLock) return
+
+  process.env.SOX_PATH = getSoxExecutablePath()
   session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
     if (permission !== 'media' || !webContents || webContents !== win?.webContents) return false
     try {
@@ -973,5 +1276,6 @@ app.whenReady().then(() => {
   startRemoteServer()
   startSystemMonitor()
   registerIpcHandlers()
-  createWindow()
+  const startHidden = isStartup && createTray()
+  createWindow(!startHidden)
 })
