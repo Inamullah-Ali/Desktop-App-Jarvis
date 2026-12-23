@@ -20,8 +20,6 @@ export default defineConfig({
                 'bufferutil',
                 'utf-8-validate',
                 'ws',
-                'playwright',
-                'playwright-core',
                 '@nut-tree-fork/nut-js',
                 'pdfkit',
                 'node-pty',
@@ -42,14 +40,8 @@ export default defineConfig({
     exclude: [
       'onnxruntime-web',
       'openwakeword-wasm-browser',
-      'playwright',
       '@huggingface/transformers',   // ✅ Naya package
     ],
-  },
-  build: {
-    rollupOptions: {
-      external: ['playwright', 'playwright-core'],
-    },
   },
   assetsInclude: ['**/*.onnx', '**/*.wasm'],
 })

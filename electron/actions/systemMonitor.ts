@@ -6,25 +6,22 @@ import { BrowserWindow, Notification } from 'electron'
 const CHECK_INTERVAL_MS = 30_000      // 30 seconds
 const CPU_THRESHOLD = 90              // 90%
 const RAM_THRESHOLD = 90              // 90%
+const RAM_RESET_THRESHOLD = 85        // Hysteresis prevents repeated alerts near the threshold.
 const COOLDOWN_MS = 5 * 60 * 1000     // 5 minutes between alerts
 
 // ── Cooldown tracking ──────────────────────────────────────────────────────
-const lastAlert: Record<string, number> = {
-  cpu: 0,
-  ram: 0,
-}
+let lastCpuAlert = 0
+let ramThresholdActive = false
+let highRamHandler: ((value: number) => void) | null = null
 
 // ── Alert sending ──────────────────────────────────────────────────────────
-function sendAlert(type: 'cpu' | 'ram', value: number): void {
+function sendCpuAlert(value: number): void {
   const now = nowMillis()
-  if (now - lastAlert[type] < COOLDOWN_MS) {
-    return   // Still in cooldown
-  }
-  lastAlert[type] = now
+  if (now - lastCpuAlert < COOLDOWN_MS) return
+  lastCpuAlert = now
 
-  const label = type === 'cpu' ? 'CPU' : 'RAM'
-  const title = `⚠️ High ${label} Usage`
-  const body = `${label} is at ${value.toFixed(1)}%. Consider closing some apps.`
+  const title = '⚠️ High CPU Usage'
+  const body = `CPU is at ${value.toFixed(1)}%. Consider closing some apps.`
 
   console.log(`[SystemMonitor] 🚨 ${title}: ${body}`)
 
@@ -46,7 +43,7 @@ function sendAlert(type: 'cpu' | 'ram', value: number): void {
     const windows = BrowserWindow.getAllWindows()
     for (const win of windows) {
       win.webContents.send('system:alert', {
-        type,
+        type: 'cpu',
         value,
         message: body,
       })
@@ -54,6 +51,10 @@ function sendAlert(type: 'cpu' | 'ram', value: number): void {
   } catch (e) {
     console.error('[SystemMonitor] UI message failed:', e)
   }
+}
+
+export function setHighRamUsageHandler(handler: ((value: number) => void) | null): void {
+  highRamHandler = handler
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -73,10 +74,19 @@ async function checkSystem(): Promise<void> {
     const ramPct = (mem.used / mem.total) * 100
 
     if (cpuPct >= CPU_THRESHOLD) {
-      sendAlert('cpu', cpuPct)
+      sendCpuAlert(cpuPct)
     }
-    if (ramPct >= RAM_THRESHOLD) {
-      sendAlert('ram', ramPct)
+    if (ramPct < RAM_RESET_THRESHOLD) {
+      if (ramThresholdActive) highRamHandler?.(0)
+      ramThresholdActive = false
+    } else if (ramPct >= RAM_THRESHOLD && !ramThresholdActive) {
+      ramThresholdActive = true
+      console.log(`[SystemMonitor] RAM usage crossed ${RAM_THRESHOLD}% (${ramPct.toFixed(1)}%).`)
+      try {
+        highRamHandler?.(ramPct)
+      } catch (error) {
+        console.error('[SystemMonitor] Could not notify the awareness handler about high RAM:', error)
+      }
     }
   } catch (e) {
     console.error('[SystemMonitor] Check failed:', e)

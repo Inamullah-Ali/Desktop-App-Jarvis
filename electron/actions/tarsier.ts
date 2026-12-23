@@ -232,6 +232,12 @@ function requiredArgument(args: Record<string, unknown>, key: string): string {
   return value.trim()
 }
 
+function rejectBrowserInteraction(windowName: string): void {
+  if (/\b(?:chrome|msedge|edge)\b|google chrome|microsoft edge/i.test(windowName)) {
+    throw new Error('Use chromux_automation for Chrome or Microsoft Edge interactions.')
+  }
+}
+
 async function resolveWindowName(windowName: string): Promise<string> {
   if (process.platform !== 'win32') return windowName
 
@@ -261,6 +267,45 @@ if ($matches.Count -gt 0) {
   return encodedTitle ? Buffer.from(encodedTitle, 'base64').toString('utf8') : windowName
 }
 
+export async function isWindowForeground(windowName: string): Promise<boolean> {
+  if (process.platform !== 'win32') return true
+
+  const encodedName = Buffer.from(windowName, 'utf8').toString('base64')
+  const script = `
+$ErrorActionPreference = 'Stop'
+$needle = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encodedName}'))
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class JarviceForegroundWindow {
+  [DllImport("user32.dll")]
+  public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")]
+  public static extern uint GetWindowThreadProcessId(IntPtr handle, out uint processId);
+}
+'@
+$window = [JarviceForegroundWindow]::GetForegroundWindow()
+[uint32]$processId = 0
+[void][JarviceForegroundWindow]::GetWindowThreadProcessId($window, [ref]$processId)
+$foreground = Get-Process -Id $processId -ErrorAction SilentlyContinue
+if ($foreground -and (
+  $foreground.ProcessName.Equals($needle, [StringComparison]::OrdinalIgnoreCase) -or
+  $foreground.MainWindowTitle.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0
+)) {
+  'true'
+} else {
+  'false'
+}
+  `.trim()
+  const encodedScript = Buffer.from(script, 'utf16le').toString('base64')
+  const { stdout } = await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedScript],
+    { timeout: 5000, windowsHide: true, encoding: 'utf8' },
+  )
+  return stdout.trim().toLowerCase() === 'true'
+}
+
 export const GET_UI_TREE_TOOL = {
   name: 'get_ui_tree',
   description: 'Get a fresh semantic YAML UI tree for a desktop window through Tarsier accessibility. Does not take a screenshot.',
@@ -275,7 +320,7 @@ export const GET_UI_TREE_TOOL = {
 
 export const CLICK_ELEMENT_TOOL = {
   name: 'click_element',
-  description: 'Click a desktop control by its exact accessibility role and name using Tarsier. No screen coordinates.',
+  description: 'Click a non-browser desktop control by its exact accessibility role and name using Tarsier. Chrome and Edge interactions must use chromux_automation. No screen coordinates.',
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -289,7 +334,7 @@ export const CLICK_ELEMENT_TOOL = {
 
 export const TYPE_INTO_ELEMENT_TOOL = {
   name: 'type_into_element',
-  description: 'Type text into a desktop control found by its exact accessibility role and name using Tarsier.',
+  description: 'Type into a non-browser desktop control found by its exact accessibility role and name using Tarsier. Chrome and Edge interactions must use chromux_automation.',
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -317,8 +362,10 @@ export function isEmptyUiTreeResult(tree: string): boolean {
 }
 
 export async function clickElement(args: Record<string, unknown>): Promise<string> {
+  const windowName = requiredArgument(args, 'window_name')
+  rejectBrowserInteraction(windowName)
   return tarsierMcp.callTool('desktop_click', {
-    window_name: await resolveWindowName(requiredArgument(args, 'window_name')),
+    window_name: await resolveWindowName(windowName),
     role: requiredArgument(args, 'role'),
     name: requiredArgument(args, 'name'),
   })
@@ -326,8 +373,10 @@ export async function clickElement(args: Record<string, unknown>): Promise<strin
 
 export async function typeIntoElement(args: Record<string, unknown>): Promise<string> {
   if (typeof args.text !== 'string') throw new Error('text must be a string.')
+  const windowName = requiredArgument(args, 'window_name')
+  rejectBrowserInteraction(windowName)
   return tarsierMcp.callTool('desktop_type', {
-    window_name: await resolveWindowName(requiredArgument(args, 'window_name')),
+    window_name: await resolveWindowName(windowName),
     role: requiredArgument(args, 'role'),
     name: requiredArgument(args, 'name'),
     text: args.text,

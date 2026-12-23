@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react'
+import { loadLiveCharacterNames } from '../utils/liveCharacterNames'
 
 type GeminiConfiguration = {
   id: string
@@ -38,6 +39,10 @@ export default function TestGemini() {
   const [error, setError] = useState('')
   const [assistantName, setAssistantName] = useState('JARVIS')
   const [userName, setUserName] = useState('')
+  const [boyCharacterName, setBoyCharacterName] = useState('Jarvis')
+  const [girlCharacterName, setGirlCharacterName] = useState('Jaanu')
+  const [proactiveAiEnabled, setProactiveAiEnabled] = useState(false)
+  const [proactiveAiSaving, setProactiveAiSaving] = useState(false)
   const [voice, setVoice] = useState('')
   const [voices, setVoices] = useState<string[]>([])
   const [autoStartSettings, setAutoStartSettings] = useState({
@@ -68,8 +73,21 @@ export default function TestGemini() {
     })
     window.jarvis.getAssistantName().then(setAssistantName)
     window.jarvis.getUserName().then(setUserName)
+    loadLiveCharacterNames()
+      .then(({ boy, girl }) => {
+        setBoyCharacterName(boy)
+        setGirlCharacterName(girl)
+      })
+      .catch((loadError: unknown) => {
+        setError(loadError instanceof Error ? loadError.message : String(loadError))
+      })
     window.jarvis.getVoice().then(setVoice)
     window.jarvis.getVoices().then(setVoices)
+    window.jarvis.getProactiveAiEnabled()
+      .then(setProactiveAiEnabled)
+      .catch((loadError: unknown) => {
+        setError(loadError instanceof Error ? loadError.message : String(loadError))
+      })
     window.jarvis.getAutoStartSettings()
       .then(setAutoStartSettings)
       .catch((loadError: unknown) => {
@@ -163,7 +181,7 @@ export default function TestGemini() {
     try {
       await window.jarvis.activateGeminiApiConfiguration(id)
       await refreshApiConfigurations()
-      setReply('✅ Active Gemini configuration changed. New Boss and ECC requests will use it.')
+      setReply('✅ Active Gemini configuration changed. New requests will use it.')
       setError('')
     } catch (activationError: unknown) {
       setError(activationError instanceof Error ? activationError.message : String(activationError))
@@ -196,8 +214,17 @@ export default function TestGemini() {
 
   // ── Save assistant config ────────────────────────────────────────────────
   const saveAssistantInfo = async () => {
-    await window.jarvis.saveAssistant(assistantName, userName)
-    setReply('✅ Assistant info save ho gayi')
+    const boy = boyCharacterName.trim().slice(0, 40) || 'Jarvis'
+    const girl = girlCharacterName.trim().slice(0, 40) || 'Jaanu'
+    try {
+      await window.jarvis.saveAssistant(assistantName, userName, boy, girl)
+      setBoyCharacterName(boy)
+      setGirlCharacterName(girl)
+      setReply('✅ Assistant aur character info save ho gayi')
+      setError('')
+    } catch (saveError: unknown) {
+      setError(saveError instanceof Error ? saveError.message : String(saveError))
+    }
   }
 
   // ── Save voice ───────────────────────────────────────────────────────────
@@ -205,6 +232,22 @@ export default function TestGemini() {
     setVoice(v)
     await window.jarvis.saveVoice(v)
     setReply(`✅ Voice "${v}" save ho gayi`)
+  }
+
+  const updateProactiveAi = async (enabled: boolean) => {
+    setProactiveAiSaving(true)
+    try {
+      const saved = await window.jarvis.saveProactiveAiEnabled(enabled)
+      setProactiveAiEnabled(saved)
+      setError('')
+      setReply(saved
+        ? '✅ Proactive AI on hai. Ye sirf event par baat shuru karega.'
+        : '✅ Proactive AI off hai.')
+    } catch (saveError: unknown) {
+      setError(saveError instanceof Error ? saveError.message : String(saveError))
+    } finally {
+      setProactiveAiSaving(false)
+    }
   }
 
   // ✅ Save command prefix
@@ -402,9 +445,39 @@ export default function TestGemini() {
           onChange={(e) => setUserName(e.target.value)}
           style={input}
         />
+        <label style={{ ...label, marginTop: 10 }}>Boy Character Name</label>
+        <input
+          value={boyCharacterName}
+          maxLength={40}
+          onChange={(e) => setBoyCharacterName(e.target.value.replace(/[\r\n]/g, '').slice(0, 40))}
+          style={input}
+        />
+        <label style={{ ...label, marginTop: 10 }}>Girl Character Name</label>
+        <input
+          value={girlCharacterName}
+          maxLength={40}
+          onChange={(e) => setGirlCharacterName(e.target.value.replace(/[\r\n]/g, '').slice(0, 40))}
+          style={input}
+        />
         <button onClick={saveAssistantInfo} style={btn}>
           Save
         </button>
+      </div>
+
+      <div style={section}>
+        <h3>Proactive AI</h3>
+        <label style={{ ...label, display: 'flex', alignItems: 'center', gap: 10 }}>
+          <input
+            type="checkbox"
+            checked={proactiveAiEnabled}
+            disabled={proactiveAiSaving}
+            onChange={(event) => void updateProactiveAi(event.target.checked)}
+          />
+          Proactive AI (Baat-cheet khud shuru karein)
+        </label>
+        <p style={{ color: '#888', fontSize: 13, marginBottom: 0 }}>
+          When enabled, Jarvis may start a conversation for local events such as 10 minutes of inactivity, high RAM, long screen time, a VS Code Backspace burst, familiar app routines, extreme saved-city weather, or late-night work. The Backspace monitor counts timing only while VS Code is active; it never stores typed text. App tracking stores app names and time, never screen contents. RAM cleanup requires your yes, and it waits 15 minutes between proactive messages except for the planned five-minute late-night follow-up.
+        </p>
       </div>
 
       {/* ✅ 4. Command Prefix ──────────────────────────────────────────── */}

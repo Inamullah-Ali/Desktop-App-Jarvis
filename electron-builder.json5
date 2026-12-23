@@ -4,7 +4,8 @@
   "appId": "YourAppID",
   "asar": true,
   "asarUnpack": [
-    "node_modules/node-pty/**"
+    "node_modules/node-pty/**",
+    "node_modules/@team-attention/chromux/**"
   ],
   "npmRebuild": false,
   "productName": "YourAppName",
@@ -14,11 +15,7 @@
   "files": [
     "electron/preload.cjs",
     "dist",
-    "dist-electron",
-    "employees/ECC/AGENTS.md",
-    "employees/ECC/agents/*.md",
-    "employees/ECC/skills/**/SKILL.md",
-    "employees/ECC/rules/**/*.md"
+    "dist-electron"
   ],
   "mac": {
     "target": [

@@ -81,7 +81,9 @@ contextBridge.exposeInMainWorld('jarvis', {
   getChatProvider: () => ipcRenderer.invoke('config:get-chat-provider'),
   getAssistantName: () => ipcRenderer.invoke('config:get-assistant-name'),
   getUserName: () => ipcRenderer.invoke('config:get-user-name'),
-  saveAssistant: (assistant, user) => ipcRenderer.invoke('config:save-assistant', assistant, user),
+  getLiveCharacterNames: () => ipcRenderer.invoke('config:get-live-character-names'),
+  saveAssistant: (assistant, user, boy, girl) =>
+    ipcRenderer.invoke('config:save-assistant', assistant, user, boy, girl),
   getVoice: () => ipcRenderer.invoke('config:get-voice'),
   getVoices: () => ipcRenderer.invoke('config:get-voices'),
   saveVoice: (voice) => ipcRenderer.invoke('config:save-voice', voice),
@@ -89,6 +91,13 @@ contextBridge.exposeInMainWorld('jarvis', {
   // ── TTS in text chat ───────────────────────────────────────────────────
   getTtsInTextChat: () => ipcRenderer.invoke('config:get-tts-text-chat'),
   saveTtsInTextChat: (enabled) => ipcRenderer.invoke('config:save-tts-text-chat', enabled),
+  getProactiveAiEnabled: () => ipcRenderer.invoke('config:get-proactive-ai'),
+  saveProactiveAiEnabled: (enabled) => ipcRenderer.invoke('config:save-proactive-ai', enabled),
+  onProactiveMessage: (callback) => {
+    const handler = (_event, message) => callback(message)
+    ipcRenderer.on('chat:proactive-message', handler)
+    return () => ipcRenderer.off('chat:proactive-message', handler)
+  },
 
   getScreenSource: (autoSelectPrimary = false) => ipcRenderer.invoke('get-screen-source', autoSelectPrimary),
   getScreenCaptureFrame: () => ipcRenderer.invoke('get-screen-frame'),
@@ -123,6 +132,7 @@ contextBridge.exposeInMainWorld('jarvis', {
     return () => ipcRenderer.off('chat:chunk', handler)
   },
   chatSendVoice: () => ipcRenderer.invoke('chat:send-voice'),
+  chatSwitchCharacter: (text) => ipcRenderer.invoke('chat:switch-character', text),
   chatStopVoice: () => ipcRenderer.invoke('chat:stop-voice'),
   setVisionPermission: (source, enabled) => ipcRenderer.invoke('chat:set-vision-permission', source, enabled),
   resolveVisionRequest: (requestId, source, frames, error) =>
@@ -190,22 +200,6 @@ contextBridge.exposeInMainWorld('jarvis', {
     ipcRenderer.on('desktop-task:progress', handler)
     return () => ipcRenderer.off('desktop-task:progress', handler)
   },
-  getAgentStates: () => ipcRenderer.invoke('agent:get-states'),
-  onAgentStateUpdate: (callback) => {
-    const handler = (_event, state) => callback(state)
-    ipcRenderer.on('agent:state-update', handler)
-    return () => ipcRenderer.off('agent:state-update', handler)
-  },
-  onAgentTaskCompleted: (callback) => {
-    const handler = (_event, completion) => callback(completion)
-    ipcRenderer.on('agent:task-completed', handler)
-    return () => ipcRenderer.off('agent:task-completed', handler)
-  },
-  onSystemAgentCompleted: (callback) => {
-    const handler = (_event, notification) => callback(notification)
-    ipcRenderer.on('system:agent-completed', handler)
-    return () => ipcRenderer.off('system:agent-completed', handler)
-  },
   chatAcknowledgmentPlayed: (id) => ipcRenderer.send('chat:acknowledgment-played', id),
 
   chatSend: (message) => ipcRenderer.invoke('chat:send', message),
@@ -216,6 +210,11 @@ contextBridge.exposeInMainWorld('jarvis', {
     const handler = (_event, history) => callback(history)
     ipcRenderer.on('chat:history-restored', handler)
     return () => ipcRenderer.off('chat:history-restored', handler)
+  },
+  onWebAutomationStatus: (callback) => {
+    const handler = (_event, message) => callback(message)
+    ipcRenderer.on('web-automation:status', handler)
+    return () => ipcRenderer.off('web-automation:status', handler)
   },
   chatClear: () => ipcRenderer.invoke('chat:clear'),
 

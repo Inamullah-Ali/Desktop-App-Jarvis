@@ -35,11 +35,19 @@ type StoredGeminiApiConfiguration = Omit<GeminiApiConfigurationSummary, 'active'
 
 const GEMINI_CONFIGURATION_FIELD = 'gemini_configurations'
 const ACTIVE_GEMINI_CONFIGURATION_FIELD = 'active_gemini_configuration_id'
+const LEGACY_PLAYWRIGHT_MCP_EXTENSION_TOKEN_FIELD = 'playwright_mcp_extension_token_encrypted'
 
 export function setConfigAccount(userId: string | null): void {
   if (userId) getAccountDataDirectory(userId)
   activeUserId = userId
-  if (userId && safeStorage.isEncryptionAvailable()) migrateLegacyApiKeys()
+  if (userId) {
+    const config = loadConfig()
+    if (Object.prototype.hasOwnProperty.call(config, LEGACY_PLAYWRIGHT_MCP_EXTENSION_TOKEN_FIELD)) {
+      delete config[LEGACY_PLAYWRIGHT_MCP_EXTENSION_TOKEN_FIELD]
+      saveConfig(config)
+    }
+    if (safeStorage.isEncryptionAvailable()) migrateLegacyApiKeys()
+  }
 }
 
 export function getConfigAccountUserId(): string | null {
@@ -89,7 +97,7 @@ export function configExists(): boolean {
 
 function requireSecureStorage(): void {
   if (!safeStorage.isEncryptionAvailable()) {
-    throw new Error('Operating-system secure storage is unavailable. Gemini API keys were not read or saved.')
+    throw new Error('Operating-system secure storage is unavailable. Secrets were not read or saved.')
   }
 }
 
@@ -455,10 +463,34 @@ export function getUserName(): string {
   return loadConfig().user_name || ''
 }
 
-export function saveAssistantConfig(assistantName: string, userName: string): void {
+export type LiveCharacterNames = { boy: string; girl: string }
+
+const DEFAULT_LIVE_CHARACTER_NAMES: LiveCharacterNames = { boy: 'Jarvis', girl: 'Jaanu' }
+
+function cleanLiveCharacterName(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback
+  return value.replace(/[\r\n]/g, ' ').trim().slice(0, 40) || fallback
+}
+
+export function getLiveCharacterNames(): LiveCharacterNames {
+  const config = loadConfig()
+  return {
+    boy: cleanLiveCharacterName(config.boy_character_name, DEFAULT_LIVE_CHARACTER_NAMES.boy),
+    girl: cleanLiveCharacterName(config.girl_character_name, DEFAULT_LIVE_CHARACTER_NAMES.girl),
+  }
+}
+
+export function saveAssistantConfig(
+  assistantName: string,
+  userName: string,
+  boyCharacterName = getLiveCharacterNames().boy,
+  girlCharacterName = getLiveCharacterNames().girl,
+): void {
   patchConfig({
     assistant_name: assistantName.trim() || 'JARVIS',
     user_name: userName.trim(),
+    boy_character_name: cleanLiveCharacterName(boyCharacterName, DEFAULT_LIVE_CHARACTER_NAMES.boy),
+    girl_character_name: cleanLiveCharacterName(girlCharacterName, DEFAULT_LIVE_CHARACTER_NAMES.girl),
   })
 }
 
@@ -548,6 +580,26 @@ export function getProactiveAudioEnabled(): boolean {
 
 export function saveProactiveAudioEnabled(enabled: boolean): void {
   patchConfig({ proactive_audio: !!enabled })
+}
+
+export function getProactiveAiEnabled(): boolean {
+  return loadConfig().proactive_ai_enabled === true
+}
+
+export function saveProactiveAiEnabled(enabled: boolean): void {
+  patchConfig({ proactive_ai_enabled: !!enabled })
+}
+
+export function getProactiveAiLastTriggeredAt(): number {
+  const timestamp = loadConfig().proactive_ai_last_triggered_at
+  return Number.isSafeInteger(timestamp) && timestamp >= 0 ? timestamp : 0
+}
+
+export function saveProactiveAiLastTriggeredAt(timestamp: number): void {
+  if (!Number.isSafeInteger(timestamp) || timestamp < 0) {
+    throw new Error('Invalid proactive AI trigger timestamp.')
+  }
+  patchConfig({ proactive_ai_last_triggered_at: timestamp })
 }
 
 // ── Media Resolution ───────────────────────────────────────────────────────

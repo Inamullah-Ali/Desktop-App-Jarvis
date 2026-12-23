@@ -33,6 +33,61 @@ function App() {
   }, [isLoggedIn, user?.uid])
 
   useEffect(() => {
+    let audioContext: AudioContext | null = null
+    const unsubscribe = window.jarvis.onProactiveMessage((message) => {
+      if (message.audioBase64) {
+        try {
+          if (!audioContext || audioContext.state === 'closed') audioContext = new AudioContext()
+          if (audioContext.state === 'suspended') void audioContext.resume()
+          const binary = window.atob(message.audioBase64)
+          const sampleCount = Math.floor(binary.length / 2)
+          const audio = audioContext.createBuffer(1, sampleCount, message.sampleRate)
+          const output = audio.getChannelData(0)
+          for (let index = 0; index < sampleCount; index++) {
+            const sample = binary.charCodeAt(index * 2) | (binary.charCodeAt(index * 2 + 1) << 8)
+            output[index] = (sample & 0x8000) ? (sample - 0x10000) / 0x8000 : sample / 0x7fff
+          }
+          const source = audioContext.createBufferSource()
+          source.buffer = audio
+          source.connect(audioContext.destination)
+          source.start()
+          return
+        } catch (error) {
+          console.error('[Proactive AI] Character-voice playback failed; using local speech:', error)
+        }
+      }
+
+      if (!window.speechSynthesis) return
+      const utterance = new SpeechSynthesisUtterance(message.text)
+      const language = /[\u0600-\u06FF]/.test(message.text) ? 'ur'
+        : /\b(kya|kaise|hai|hain|mujhe|aap|mera|nahi|ji|acha|theek|karo|batao)\b/i.test(message.text) ? 'ur'
+          : 'en'
+      const voices = window.speechSynthesis.getVoices()
+      const genderPattern = message.character === 'girl'
+        ? /female|woman|zira|susan|eva|aria|jenny|hazel|samantha|karen|moira/i
+        : /male|man|david|mark|guy|ryan|james|daniel|alex/i
+      const voice = voices.find((candidate) => genderPattern.test(candidate.name))
+        || (language === 'ur'
+          ? voices.find((candidate) => /^(ur|hi|en-IN)/i.test(candidate.lang))
+          : voices.find((candidate) => /^en(-US|-GB)?$/i.test(candidate.lang)))
+        || voices[0]
+      if (voice) {
+        utterance.voice = voice
+        utterance.lang = voice.lang
+      } else {
+        utterance.lang = language === 'ur' ? 'ur-PK' : 'en-US'
+      }
+      utterance.pitch = message.character === 'girl' ? 1.08 : 0.94
+      window.speechSynthesis.speak(utterance)
+    })
+
+    return () => {
+      unsubscribe()
+      if (audioContext && audioContext.state !== 'closed') void audioContext.close()
+    }
+  }, [])
+
+  useEffect(() => {
     if (!isLoggedIn || !user?.uid) {
       setScreenShareStream(null)
       setScreenShareStatus({ state: 'waiting', message: 'Waiting for mobile request' })

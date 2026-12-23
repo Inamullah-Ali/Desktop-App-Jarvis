@@ -3,9 +3,11 @@ import https from 'node:https'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
+import { isIP } from 'node:net'
 import { BrowserWindow, shell } from 'electron'
 import { notifyDesktopDownload, type DesktopDownloadProgress } from '../core/pushNotifications'
 import { getDenoExecutablePath, getFfmpegExecutablePath, getYtDlpExecutablePath } from '../core/pathManager'
+import { chromuxAutomation } from './chromux'
 
 declare global {
   interface Window {
@@ -50,11 +52,18 @@ async function processDownloadQueue() {
 }
 
 // ── Helper: HTTP GET ───────────────────────────────────────────────────────
-function httpGet(url: string, timeoutMs: number = 10000, extraHeaders: Record<string, string> = {}): Promise<string> {
+function httpGet(
+  rawUrl: string,
+  timeoutMs: number = 10_000,
+  extraHeaders: Record<string, string> = {},
+  redirects = 0,
+): Promise<string> {
+  const url = validatePublicHttpUrl(rawUrl)
+  if (redirects > 5) return Promise.reject(new Error('The request exceeded the redirect limit.'))
   return new Promise((resolve, reject) => {
-    const lib = url.startsWith('https') ? https : http
+    const lib = url.startsWith('https:') ? https : http
     const headers = {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      'User-Agent': 'Jarvice Desktop',
       'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       'Accept-Language': 'en-US,en;q=0.9,ur;q=0.8',
       ...extraHeaders,
@@ -63,7 +72,7 @@ function httpGet(url: string, timeoutMs: number = 10000, extraHeaders: Record<st
       if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         const redirectUrl = res.headers.location.startsWith('http') ? res.headers.location : new URL(res.headers.location, url).toString()
         res.resume()
-        httpGet(redirectUrl, timeoutMs, extraHeaders).then(resolve).catch(reject)
+        httpGet(redirectUrl, timeoutMs, extraHeaders, redirects + 1).then(resolve, reject)
         return
       }
       let data = ''
@@ -72,6 +81,101 @@ function httpGet(url: string, timeoutMs: number = 10000, extraHeaders: Record<st
     })
     req.on('timeout', () => { req.destroy(); reject(new Error('Request timeout')) })
     req.on('error', (e) => reject(e))
+  })
+}
+
+function validatePublicHttpUrl(rawUrl: string): string {
+  const parsed = new URL(rawUrl)
+  if (
+    (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')
+    || parsed.username
+    || parsed.password
+  ) {
+    throw new Error('Only public HTTP(S) URLs without embedded credentials are supported.')
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  const octets = isIP(host) === 4 ? host.split('.').map(Number) : null
+  const privateIpv4 = octets !== null && (
+    octets[0] === 0
+    || octets[0] === 10
+    || octets[0] === 127
+    || (octets[0] === 169 && octets[1] === 254)
+    || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31)
+    || (octets[0] === 192 && octets[1] === 168)
+  )
+  if (
+    host === 'localhost'
+    || host.endsWith('.localhost')
+    || host.endsWith('.local')
+    || privateIpv4
+    || (isIP(host) === 6 && (host === '::1' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')))
+  ) {
+    throw new Error('Local and private-network URLs are not supported.')
+  }
+  return parsed.toString()
+}
+
+function httpGetBuffer(
+  rawUrl: string,
+  timeoutMs: number,
+  onProgress: (received: number, total: number) => void,
+  redirects = 0,
+): Promise<{ buffer: Buffer; contentType: string; total: number }> {
+  const url = validatePublicHttpUrl(rawUrl)
+  if (redirects > 5) return Promise.reject(new Error('The download exceeded the redirect limit.'))
+
+  return new Promise((resolve, reject) => {
+    const lib = url.startsWith('https:') ? https : http
+    const request = lib.get(url, {
+      timeout: timeoutMs,
+      headers: {
+        'User-Agent': 'Jarvice Desktop',
+        Accept: '*/*',
+      },
+    }, (response) => {
+      const location = response.headers.location
+      if (
+        response.statusCode
+        && response.statusCode >= 300
+        && response.statusCode < 400
+        && location
+      ) {
+        response.resume()
+        const nextUrl = new URL(location, url).toString()
+        httpGetBuffer(nextUrl, timeoutMs, onProgress, redirects + 1).then(resolve, reject)
+        return
+      }
+
+      const status = response.statusCode ?? 0
+      if (status < 200 || status >= 300) {
+        response.resume()
+        reject(new Error(`Download request failed with HTTP ${status}.`))
+        return
+      }
+
+      const total = Number(response.headers['content-length']) || 0
+      const chunks: Buffer[] = []
+      let received = 0
+      response.on('data', (chunk: Buffer | string) => {
+        const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        received += data.length
+        if (received > 250 * 1024 * 1024) {
+          response.destroy(new Error('The requested file exceeds the 250 MB download limit.'))
+          return
+        }
+        chunks.push(data)
+        onProgress(received, total)
+      })
+      response.on('end', () => resolve({
+        buffer: Buffer.concat(chunks),
+        contentType: String(response.headers['content-type'] || ''),
+        total: received,
+      }))
+      response.on('error', reject)
+    })
+    request.on('timeout', () => request.destroy(new Error('Download request timed out.')))
+    request.on('error', reject)
   })
 }
 
@@ -121,9 +225,8 @@ export async function getNews(args: Record<string, any>): Promise<string> {
 }
 
 // ══════════════════════════════════════════════════════════════════════════
-// CDP CONNECTION
+// CHROME HELPERS
 // ══════════════════════════════════════════════════════════════════════════
-const CDP_ENDPOINT = 'http://localhost:9222'
 const CHROME_PATHS = [
   'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
   'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
@@ -153,140 +256,6 @@ async function openUrlInChrome(url: string): Promise<void> {
     chrome.once('error', reject)
   })
   chrome.unref()
-}
-
-function isChromeDebugRunning(): Promise<boolean> {
-  return new Promise((resolve) => {
-    const req = http.get('http://localhost:9222/json/version', { timeout: 2000 }, (res) => { res.resume(); resolve(res.statusCode === 200) })
-    req.on('error', () => resolve(false))
-    req.on('timeout', () => { req.destroy(); resolve(false) })
-  })
-}
-
-async function launchChromeWithDebug(): Promise<void> {
-  const browserPath = findBrowserPath()
-  if (!browserPath) throw new Error('Chrome install nahi mila.')
-  const debugProfileDir = path.join(process.env.LOCALAPPDATA || process.env.TEMP || '', 'JarvisCDPProfile')
-  if (!fs.existsSync(debugProfileDir)) fs.mkdirSync(debugProfileDir, { recursive: true })
-
-  const { spawn } = await import('node:child_process')
-  const child = spawn(browserPath, ['--remote-debugging-port=9222', '--remote-allow-origins=http://localhost:9222', '--user-data-dir=' + debugProfileDir, '--no-first-run'], { detached: true, stdio: 'ignore' })
-  child.unref()
-
-  const maxWait = 20000
-  const startTime = nowMillis()
-  while (nowMillis() - startTime < maxWait) {
-    await new Promise((r) => setTimeout(r, 500))
-    if (await isChromeDebugRunning()) return
-  }
-  throw new Error('Chrome start nahi ho raha.')
-}
-
-async function connectToExistingChrome(): Promise<any> {
-  const { chromium } = await import('playwright')
-  if (!(await isChromeDebugRunning())) await launchChromeWithDebug()
-  return await chromium.connectOverCDP(CDP_ENDPOINT, { timeout: 15000 })
-}
-
-export const BROWSER_CONTROL_TOOL = {
-  name: 'browser_control',
-  description:
-    'Controls Jarvis-managed Chrome tabs for the user: list tabs, open a URL, navigate, go back or forward, reload, close a tab, or read the current page. ' +
-    'It does not click purchase/submit buttons or execute arbitrary scripts. For search use google_search or youtube_search.',
-  parameters: {
-    type: 'OBJECT',
-    properties: {
-      action: {
-        type: 'STRING',
-        description: 'list_tabs | open_url | navigate | back | forward | reload | close_tab | read_page',
-      },
-      url: { type: 'STRING', description: 'HTTP(S) URL for open_url or navigate' },
-      index: { type: 'NUMBER', description: 'Optional zero-based tab index; defaults to the most recently opened tab' },
-    },
-    required: ['action'],
-  },
-}
-
-function validateBrowserUrl(rawUrl: unknown): string {
-  if (typeof rawUrl !== 'string' || !rawUrl.trim()) throw new Error('Provide an HTTP(S) URL.')
-  const url = new URL(rawUrl.trim())
-  if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) {
-    throw new Error('Only HTTP and HTTPS web addresses are supported.')
-  }
-  return url.toString()
-}
-
-export async function browserControl(args: Record<string, unknown>): Promise<string> {
-  const action = String(args.action ?? '').trim().toLowerCase()
-  let browser: any = null
-  try {
-    browser = await connectToExistingChrome()
-    const context = browser.contexts()[0] || await browser.newContext()
-    const pages = context.pages()
-    if (action === 'list_tabs') {
-      if (pages.length === 0) return 'No browser tabs are open.'
-      const tabs = await Promise.all(pages.map(async (page: any, index: number) => ({
-        index,
-        title: await page.title().catch(() => ''),
-        url: page.url(),
-      })))
-      return `Open tabs (index starts at 0):\n${tabs.map((tab) => `${tab.index}. ${tab.title || '(untitled)'}\n   ${tab.url}`).join('\n')}`
-    }
-
-    if (action === 'open_url') {
-      const page = await context.newPage()
-      await page.goto(validateBrowserUrl(args.url), { waitUntil: 'domcontentloaded', timeout: 30000 })
-      return `Opened ${page.url()}${await page.title().then((title: string) => ` — ${title}`)}`
-    }
-    if (pages.length === 0) return 'No browser tab is open. Use open_url first.'
-
-    const requestedIndex = args.index === undefined ? pages.length - 1 : Number(args.index)
-    if (!Number.isInteger(requestedIndex) || requestedIndex < 0 || requestedIndex >= pages.length) {
-      return `Tab index must be between 0 and ${pages.length - 1}.`
-    }
-    const page = pages[requestedIndex]
-
-    switch (action) {
-      case 'navigate': {
-        await page.goto(validateBrowserUrl(args.url), { waitUntil: 'domcontentloaded', timeout: 30000 })
-        return `Navigated to ${page.url()}`
-      }
-      case 'back': {
-        await page.goBack({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => null)
-        return `Current page: ${page.url()}`
-      }
-      case 'forward': {
-        await page.goForward({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => null)
-        return `Current page: ${page.url()}`
-      }
-      case 'reload':
-        await page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 })
-        return `Reloaded ${page.url()}`
-      case 'close_tab': {
-        const closedUrl = page.url()
-        await page.close()
-        return `Closed browser tab: ${closedUrl}`
-      }
-      case 'read_page': {
-        const result = await page.evaluate(() => ({
-          title: document.title,
-          text: document.body?.innerText ?? '',
-        }))
-        const text = result.text.trim().slice(0, 8000)
-        return `Page: ${result.title || '(untitled)'}\nURL: ${page.url()}\n\n${text || '(No readable page text.)'}`
-      }
-      default:
-        return `Unknown browser action: ${action || '(empty)'}.`
-    }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    console.error(`[browserControl] ${action || 'unknown action'} failed:`, error)
-    return `Browser action failed: ${message}`
-  } finally {
-    if (browser) await browser.close().catch((error: unknown) => {
-      console.error('[browserControl] Could not disconnect from Chrome:', error)
-    })
-  }
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -354,96 +323,53 @@ export const IMAGE_SEARCH_TOOL = {
 
 export async function imageSearch(args: Record<string, any>): Promise<string> {
   const query = String(args?.query || '').trim()
+  if (!query) return 'No image search query provided.'
   const count = Math.min(15, Math.max(1, Number(args?.count || 8)))
   const shouldDownload = Boolean(args?.download)
   const filename = String(args?.filename || '').trim()
 
-  let browser: any = null
   try {
-    browser = await connectToExistingChrome()
-    const context = browser.contexts()[0] || await browser.newContext()
-    const page = await context.newPage()
-
-    await page.goto(`https://www.bing.com/images/search?q=${encodeURIComponent(query)}`, { waitUntil: 'domcontentloaded', timeout: 30000 })
-    await page.waitForTimeout(3000)
-
-    const images: Array<{ url: string }> = await page.evaluate((max: number) => {
-      const items: Array<{ url: string }> = []
-      const seen = new Set<string>()
-      const anchors = Array.from(document.querySelectorAll('a.iusc')) as HTMLAnchorElement[]
-      for (const a of anchors) {
-        if (items.length >= max) break
-        const mAttr = a.getAttribute('m')
-        if (!mAttr) continue
-        try {
-          const data = JSON.parse(mAttr)
-          const url = data.murl
-          if (url && url.startsWith('http') && !seen.has(url)) {
-            seen.add(url)
-            items.push({ url })
-          }
-        } catch (e) { }
-      }
-      return items
-    }, count)
-
-    if (images.length === 0) { await page.close(); return `No images found.` }
-
-    if (shouldDownload) {
-      const targetUrl = images[0].url
-      const downloadsDir = path.join(process.env.USERPROFILE || '', 'Downloads')
-      let finalFilename = filename || `image_${nowMillis()}.jpg`
-      if (!finalFilename.includes('.')) finalFilename += '.jpg'
-
+    const html = await httpGet(
+      `https://www.bing.com/images/search?q=${encodeURIComponent(query)}`,
+      20_000,
+    )
+    const imageUrls: string[] = []
+    const seen = new Set<string>()
+    const attributePattern = /\bm=(?:"([^"]+)"|'([^']+)')/g
+    let match: RegExpExecArray | null
+    while ((match = attributePattern.exec(html)) !== null && imageUrls.length < count) {
+      const metadata = decodeHtmlEntities(match[1] || match[2] || '')
       try {
-        const result = await page.evaluate(async (fileUrl: string) => {
-          const res = await fetch(fileUrl, { headers: { 'Referer': 'https://www.bing.com/' } })
-          if (!res.ok) return { ok: false, status: res.status }
-          const blob = await res.blob()
-          const reader = new FileReader()
-          return await new Promise<any>((resolve) => {
-            reader.onload = () => resolve({ ok: true, data: (reader.result as string).split(',')[1], type: blob.type })
-            reader.readAsDataURL(blob)
-          })
-        }, targetUrl)
-
-        if (result.ok && result.data) {
-          const savePath = path.join(downloadsDir, finalFilename)
-          fs.writeFileSync(savePath, Buffer.from(result.data, 'base64'))
-          await page.close()
-          emitDownloadProgress({
-            id: `img_${nowMillis()}`,
-            state: 'complete',
-            received: 100,
-            total: 100,
-            percent: 100,
-            cancellable: false,
-            path: finalFilename,
-            title: 'Image download',
-            type: 'file',
-            timestamp: nowMillis(),
-          })
-          return `✅ Image download ho gayi!\n📁 Save ki gayi: ${savePath}\n📄 Naam: ${finalFilename}\n🔗 Source: ${targetUrl}`
+        const imageUrl = new URL(JSON.parse(metadata).murl)
+        if (
+          (imageUrl.protocol === 'https:' || imageUrl.protocol === 'http:')
+          && !seen.has(imageUrl.href)
+        ) {
+          seen.add(imageUrl.href)
+          imageUrls.push(imageUrl.href)
         }
-      } catch (err) { }
-      await page.close()
-      return `Image mili lekin download fail ho gaya.`
+      } catch {
+        continue
+      }
     }
 
-    await page.close()
-    return `Image results for "${query}":\n` + images.map((img, i) => `\n${i + 1}. ${img.url}`).join('')
-  } catch (e: any) { return `Image search failed: ${e.message}` }
-  finally { if (browser) try { await browser.close() } catch { } }
+    if (imageUrls.length === 0) return `No accessible image results found for "${query}".`
+    if (shouldDownload) {
+      return downloadFile({ url: imageUrls[0], filename: filename || `image_${nowMillis()}.jpg` })
+    }
+    return `Image results for "${query}":\n${imageUrls.map((url, index) => `\n${index + 1}. ${url}`).join('')}`
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return `Image search failed: ${message}`
+  }
 }
-
-// ... (aapke imports aur baqi code waisay hi rahenge)
 
 // ══════════════════════════════════════════════════════════════════════════
 // ✅ TOOL 4: youtube_search — Play Video & Playlist Support
 // ══════════════════════════════════════════════════════════════════════════
 export const YOUTUBE_SEARCH_TOOL = {
   name: 'youtube_search',
-  description: "Opens ordinary YouTube searches in the user's existing Chrome profile. If playVideo is true, it will play the first result; if download is true, it will download.",
+  description: "Opens ordinary YouTube searches in the user's regular Chrome profile. If playVideo is true, it opens the first result; if download is true, yt-dlp downloads it.",
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -458,118 +384,117 @@ export const YOUTUBE_SEARCH_TOOL = {
   },
 }
 
+type YouTubeResult = { title: string; url: string }
+
+function extractYouTubeResults(html: string, isPlaylist: boolean, count: number): YouTubeResult[] {
+  const marker = html.indexOf('ytInitialData')
+  const start = marker >= 0 ? html.indexOf('{', marker) : -1
+  if (start < 0) return []
+
+  let depth = 0
+  let inString = false
+  let escaped = false
+  let end = -1
+  for (let index = start; index < html.length; index++) {
+    const character = html[index]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (character === '\\') escaped = true
+      else if (character === '"') inString = false
+      continue
+    }
+    if (character === '"') inString = true
+    else if (character === '{') depth++
+    else if (character === '}' && --depth === 0) {
+      end = index + 1
+      break
+    }
+  }
+  if (end < 0) return []
+
+  const initialData: unknown = JSON.parse(html.slice(start, end))
+  const results: YouTubeResult[] = []
+  const visited = new Set<string>()
+  const visit = (value: unknown): void => {
+    if (results.length >= count || value === null || typeof value !== 'object') return
+    if (Array.isArray(value)) {
+      value.forEach(visit)
+      return
+    }
+
+    const record = value as Record<string, unknown>
+    const rendererKey = isPlaylist ? 'playlistRenderer' : 'videoRenderer'
+    const renderer = record[rendererKey]
+    if (renderer && typeof renderer === 'object' && !Array.isArray(renderer)) {
+      const item = renderer as Record<string, unknown>
+      const titleValue = item.title
+      const titleRecord = titleValue && typeof titleValue === 'object'
+        ? titleValue as Record<string, unknown>
+        : {}
+      const title = typeof titleRecord.simpleText === 'string'
+        ? titleRecord.simpleText
+        : Array.isArray(titleRecord.runs)
+          ? titleRecord.runs
+            .filter((run): run is Record<string, unknown> => run !== null && typeof run === 'object')
+            .map((run) => typeof run.text === 'string' ? run.text : '')
+            .join('')
+          : ''
+      const id = isPlaylist ? item.playlistId : item.videoId
+      if (title && typeof id === 'string') {
+        const url = isPlaylist
+          ? `https://www.youtube.com/playlist?list=${encodeURIComponent(id)}`
+          : `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`
+        if (!visited.has(url)) {
+          visited.add(url)
+          results.push({ title: decodeHtmlEntities(title), url })
+        }
+      }
+    }
+    Object.values(record).forEach(visit)
+  }
+  visit(initialData)
+  return results
+}
+
 export async function youtubeSearch(args: Record<string, any>): Promise<string> {
   const query = String(args?.query || '').trim()
   const count = Math.min(15, Math.max(1, Number(args?.count || 8)))
   const shouldDownload = Boolean(args?.download)
   const audioOnly = Boolean(args?.audioOnly)
   const isPlaylist = Boolean(args?.isPlaylist)
-  const playVideo = Boolean(args?.playVideo) // ✅ Naya
+  const playVideo = Boolean(args?.playVideo)
 
   if (!query) return 'No YouTube search query provided.'
+  const playlistFilter = isPlaylist ? '&sp=EgIQAw%3D%3D' : ''
+  const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}${playlistFilter}`
+
   if (!shouldDownload && !playVideo) {
-    const playlistFilter = isPlaylist ? '&sp=EgIQAw%3D%3D' : ''
-    const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}${playlistFilter}`
-    try {
-      await openUrlInChrome(searchUrl)
-      return `YouTube search for "${query}" opened in Chrome.\n${searchUrl}`
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      console.error('[youtubeSearch] Could not open search in Chrome:', error)
-      return `Could not open YouTube search in Chrome: ${message}`
-    }
+    await openUrlInChrome(searchUrl)
+    return `YouTube search for "${query}" opened in Chrome.\n${searchUrl}`
   }
 
-  let browser: any = null
   try {
-    browser = await connectToExistingChrome()
-    const context = browser.contexts()[0] || await browser.newContext()
-    const page = await context.newPage()
+    const html = await httpGet(searchUrl, 20_000)
+    const results = extractYouTubeResults(html, isPlaylist, count)
+    if (results.length === 0) {
+      await openUrlInChrome(searchUrl)
+      return `YouTube did not return readable search results. The search page is open for manual review:\n${searchUrl}`
+    }
 
-    const playlistFilter = isPlaylist ? '&sp=EgIQAw%3D%3D' : ''
-    await page.goto(`https://www.youtube.com/results?search_query=${encodeURIComponent(query)}${playlistFilter}`, { waitUntil: 'domcontentloaded', timeout: 30000 })
-    await page.waitForTimeout(3000)
-
-    const videos: Array<{ title: string; url: string }> = await page.evaluate((max: number) => {
-      const items: Array<{ title: string; url: string }> = []
-      const playlist = new URLSearchParams(location.search).get('sp') === 'EgIQAw=='
-      const elements = document.querySelectorAll(playlist ? 'ytd-playlist-renderer' : 'ytd-video-renderer')
-      for (const el of Array.from(elements)) {
-        if (items.length >= max) break
-        const titleEl = el.querySelector('#video-title, #title')
-        const linkEl = el.querySelector(playlist ? 'a#thumbnail[href*="/playlist?"]' : 'a#thumbnail')
-        if (titleEl && linkEl) {
-          const title = titleEl.textContent?.trim() || ''
-          const href = (linkEl as HTMLAnchorElement).href || ''
-          if (title && href && !items.some((item) => item.url === href)) items.push({ title, url: href })
-        }
-      }
-      return items
-    }, count)
-
-    await page.close()
-
-    if (videos.length === 0) return `YouTube par "${query}" ke liye koi video nahi mili.`
-
-    // ✅ PLAY VIDEO LOGIC (Naya)
+    const first = results[0]
     if (playVideo) {
-      const firstVideo = videos[0]
-      let targetUrl = firstVideo.url
-      if (targetUrl.includes('&')) targetUrl = targetUrl.split('&')[0]
-      
-      console.log(`[youtubeSearch] Playing video: ${targetUrl}`)
-      
-      // Browser mein video khol dein
-      const playPage = await context.newPage()
-      await playPage.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 30000 })
-      
-      // ✅ ZABARDAST FIX: Play button par click karein taake video chale
-      try {
-        await playPage.waitForTimeout(2000) // Page load hone dein
-        
-        // YouTube ka play button dhundhein
-        const playButton = await playPage.$('button.ytp-large-play-button, .ytp-play-button')
-        if (playButton) {
-          await playButton.click()
-          console.log('[youtubeSearch] ✅ Play button clicked')
-        } else {
-          // Agar button na mile to keyboard se 'k' dabayein (YouTube play/pause hotkey)
-          await playPage.keyboard.press('k')
-          console.log('[youtubeSearch] ✅ Pressed "k" to play')
-        }
-      } catch (e) {
-        console.log('[youtubeSearch] ⚠️ Could not auto-play:', e)
-      }
-      
-      return `✅ Video chala diya: ${firstVideo.title}\n🔗 ${targetUrl}\n\n(Video browser mein play ho raha hai. Koi aur tool call nahi karna.)`
+      await openUrlInChrome(first.url)
+      return `Opened "${first.title}" in Chrome:\n${first.url}`
     }
-
-    // ✅ DOWNLOAD LOGIC
-    if (shouldDownload) {
-      let targetUrl = videos[0].url
-      const targetTitle = videos[0].title
-      
-      if (isPlaylist) {
-        const playlistUrl = new URL(targetUrl)
-        if (!playlistUrl.pathname.includes('/playlist') || !playlistUrl.searchParams.has('list')) {
-          return `YouTube did not return a playlist for "${query}". Try a more specific playlist name.`
-        }
-        targetUrl = `${playlistUrl.origin}${playlistUrl.pathname}?list=${encodeURIComponent(playlistUrl.searchParams.get('list') || '')}`
-        const downloadResult = await downloadMedia({ url: targetUrl, audioOnly, isPlaylist: true })
-        return `✅ Playlist download request queue mein add ho gayi hai.\n${downloadResult}`
-      }
-
-      if (targetUrl.includes('&')) targetUrl = targetUrl.split('&')[0]
-      const downloadResult = await downloadMedia({ url: targetUrl, audioOnly })
-      return `✅ Video download shuru ho gayi: ${targetTitle}\n${downloadResult}\n\n(Ab tumhe koi aur tool call nahi karna.)`
-    }
-
-    return `YouTube results for "${query}":\n` + videos.map((vid, i) => `\n${i + 1}. ${vid.title}\n   🔗 ${vid.url}`).join('')
-
-  } catch (e: any) {
-    return `YouTube search failed: ${e.message}`
-  } finally {
-    if (browser) try { await browser.close() } catch { }
+    const downloadResult = await downloadMedia({
+      url: first.url,
+      audioOnly,
+      isPlaylist,
+    })
+    return `${isPlaylist ? 'Playlist' : 'Video'} download requested for "${first.title}".\n${downloadResult}`
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return `YouTube search failed: ${message}`
   }
 }
 
@@ -733,39 +658,84 @@ export const DOWNLOAD_FILE_TOOL = {
   parameters: { type: 'OBJECT', properties: { url: { type: 'STRING' }, filename: { type: 'STRING' } }, required: ['url'] },
 }
 
+function getHtmlAttribute(tag: string, name: string): string {
+  const match = tag.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i'))
+  return decodeHtmlEntities(match?.[1] ?? match?.[2] ?? match?.[3] ?? '')
+}
+
+function findImageUrlInHtml(html: string, pageUrl: string): string | null {
+  const metaTags = html.match(/<meta\b[^>]*>/gi) ?? []
+  for (const tag of metaTags) {
+    const property = getHtmlAttribute(tag, 'property') || getHtmlAttribute(tag, 'name')
+    if (property.toLowerCase() !== 'og:image') continue
+    const content = getHtmlAttribute(tag, 'content')
+    if (content) return new URL(content, pageUrl).toString()
+  }
+
+  const imageTags = html.match(/<img\b[^>]*>/gi) ?? []
+  for (const tag of imageTags) {
+    const source = getHtmlAttribute(tag, 'src')
+    if (source && /^https?:\/\//i.test(source)) return source
+  }
+  return null
+}
+
+function getSafeDownloadFilename(input: string): string {
+  const safeName = input
+    .replace(/[<>:"/\\|?*]/g, '_')
+    .split('')
+    .map((character) => character.charCodeAt(0) < 32 ? '_' : character)
+    .join('')
+  const baseName = path.basename(safeName).trim()
+  return baseName.replace(/[. ]+$/g, '') || `download_${nowMillis()}`
+}
+
+function reserveDownloadPath(downloadsDir: string, fileName: string): string {
+  const parsed = path.parse(fileName)
+  for (let suffix = 0; suffix < 100; suffix++) {
+    const candidate = path.join(
+      downloadsDir,
+      `${parsed.name}${suffix === 0 ? '' : `_${suffix}`}${parsed.ext}`,
+    )
+    try {
+      const descriptor = fs.openSync(candidate, 'wx')
+      fs.closeSync(descriptor)
+      return candidate
+    } catch (error) {
+      if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'EEXIST') {
+        continue
+      }
+      throw error
+    }
+  }
+  throw new Error('Could not reserve a unique download filename.')
+}
+
 export async function downloadFile(args: Record<string, any>): Promise<string> {
   const url = String(args?.url || '').trim()
   if (!url) return 'No URL provided.'
-  
-  let customFilename = String(args?.filename || '').trim()
-  if (customFilename && !customFilename.includes('.')) customFilename += '.jpg'
 
-  const downloadsDir = path.join(process.env.USERPROFILE || '', 'Downloads')
-  let browser: any = null
-  let downloadId: string | null = null
-  
+  const rawFilename = typeof args.filename === 'string' ? args.filename.trim() : ''
+  const requestedFilename = rawFilename ? getSafeDownloadFilename(rawFilename) : ''
+  const downloadsDir = path.join(
+    process.env.USERPROFILE || process.env.HOME || process.cwd(),
+    'Downloads',
+  )
+  const downloadId = `file_${nowMillis()}`
+  const title = requestedFilename || 'File download'
+
   try {
-    browser = await connectToExistingChrome()
-    const context = browser.contexts()[0] || await browser.newContext({ acceptDownloads: true })
-    const page = await context.newPage()
-    
-    const isDirectImage = /\.(jpg|jpeg|png|gif|webp|bmp)(\?|$)/i.test(url)
+    const safeUrl = validatePublicHttpUrl(url)
+    const isDirectImage = /\.(jpg|jpeg|png|gif|webp|bmp|avif)(?:[?#]|$)/i.test(safeUrl)
     let finalImageUrl = url
 
     if (!isDirectImage) {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => { })
-      const foundImg = await page.evaluate(() => {
-        const ogImg = document.querySelector('meta[property="og:image"]')
-        if (ogImg && ogImg.getAttribute('content')) return ogImg.getAttribute('content')
-        const imgs = Array.from(document.querySelectorAll('img')).map(img => img.src).filter(src => src.startsWith('http'))
-        return imgs.length > 0 ? imgs[0] : null
-      })
+      const html = await httpGet(safeUrl, 20_000)
+      const foundImg = findImageUrlInHtml(html, safeUrl)
       if (foundImg) finalImageUrl = foundImg
     }
 
-    const currentDownloadId = `file_${nowMillis()}`
-    downloadId = currentDownloadId
-    const title = customFilename || 'File download'
+    fs.mkdirSync(downloadsDir, { recursive: true })
     emitDownloadProgress({
       id: downloadId,
       state: 'downloading',
@@ -777,14 +747,14 @@ export async function downloadFile(args: Record<string, any>): Promise<string> {
     })
     let lastReportedPercent = -5
     let lastReportedBytes = 0
-    await page.exposeFunction('__jarvisReportDownloadProgress', (received: number, total: number) => {
+    const result = await httpGetBuffer(finalImageUrl, 30_000, (received, total) => {
       const percent = total > 0 ? Math.round((received / total) * 100) : undefined
       if (percent !== undefined && percent < lastReportedPercent + 5 && percent < 100) return
       if (percent === undefined && received - lastReportedBytes < 1024 * 1024) return
       if (percent !== undefined) lastReportedPercent = percent
       lastReportedBytes = received
       emitDownloadProgress({
-        id: currentDownloadId,
+        id: downloadId,
         state: 'downloading',
         received,
         total,
@@ -795,83 +765,65 @@ export async function downloadFile(args: Record<string, any>): Promise<string> {
       })
     })
 
-    const result = await page.evaluate(async (fileUrl: string) => {
-      const res = await fetch(fileUrl, { headers: { 'Referer': 'https://www.google.com/', 'User-Agent': 'Mozilla/5.0' } })
-      if (!res.ok) return { ok: false, status: res.status }
-      const total = Number(res.headers.get('content-length')) || 0
-      const chunks: BlobPart[] = []
-      const stream = res.body?.getReader()
-      if (stream) {
-        let received = 0
-        let done = false
-        while (!done) {
-          const chunk = await stream.read()
-          done = chunk.done
-          const value = chunk.value
-          if (done || !value) continue
-          chunks.push(value)
-          received += value.byteLength
-          await window.__jarvisReportDownloadProgress?.(received, total)
-        }
-      } else {
-        chunks.push(await res.blob())
-      }
-      const blob = new Blob(chunks, { type: res.headers.get('content-type') || '' })
-      const reader = new FileReader()
-      return await new Promise<{ ok: boolean; status?: number; data?: string; type?: string }>((resolve) => {
-        reader.onload = () => resolve({ ok: true, data: (reader.result as string).split(',')[1], type: blob.type })
-        reader.readAsDataURL(blob)
-      })
-    }, finalImageUrl)
-    
-    if (result.ok && result.data) {
-      const ext = result.type?.split('/')[1] || 'jpg'
-      const finalFilename = customFilename || `image_${nowMillis()}.${ext}`
-      const savePath = path.join(downloadsDir, finalFilename)
-      fs.writeFileSync(savePath, Buffer.from(result.data, 'base64'))
-      await page.close()
-
-      emitDownloadProgress({
-        id: currentDownloadId,
-        state: 'complete',
-        received: 100,
-        total: 100,
-        percent: 100,
-        cancellable: false,
-        path: finalFilename,
-        title: 'Image download',
-        type: 'file',
-        timestamp: nowMillis(),
-      })
-
-      return `✅ File download ho gayi!\n📁 Save ki gayi: ${savePath}\n📄 Naam: ${finalFilename}`
+    const mimeType = result.contentType.split(';')[0].toLowerCase()
+    if (mimeType === 'text/html' || mimeType === 'application/json') {
+      throw new Error('The URL returned a webpage rather than a downloadable file.')
     }
-    await page.close()
+    const extensionByMimeType: Record<string, string> = {
+      'image/jpeg': 'jpg',
+      'image/png': 'png',
+      'image/gif': 'gif',
+      'image/webp': 'webp',
+      'image/avif': 'avif',
+      'application/pdf': 'pdf',
+    }
+    const contentTypeExtension = extensionByMimeType[mimeType] || ''
+    const urlExtension = path.extname(new URL(finalImageUrl).pathname).slice(1)
+    const extension = (contentTypeExtension || urlExtension || 'bin').toLowerCase()
+    const baseName = requestedFilename
+      ? path.parse(requestedFilename).name
+      : `download_${nowMillis()}`
+    const requestedExtension = requestedFilename ? path.extname(requestedFilename).slice(1) : ''
+    const finalFilename = `${baseName}.${requestedExtension || extension}`
+    const savePath = reserveDownloadPath(downloadsDir, finalFilename)
+    try {
+      fs.writeFileSync(savePath, result.buffer)
+    } catch (error) {
+      try {
+        fs.unlinkSync(savePath)
+      } catch (cleanupError) {
+        console.error('[downloadFile] Could not remove the incomplete download:', cleanupError)
+      }
+      throw error
+    }
+    const savedFilename = path.basename(savePath)
+
+    emitDownloadProgress({
+      id: downloadId,
+      state: 'complete',
+      received: result.total,
+      total: result.total,
+      percent: 100,
+      cancellable: false,
+      path: savedFilename,
+      title,
+      type: 'file',
+      timestamp: nowMillis(),
+    })
+    return `File downloaded to ${savePath}.`
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : String(error)
+    console.error('[downloadFile] Download failed:', error)
     emitDownloadProgress({
       id: downloadId,
       state: 'error',
       received: 0,
-      error: `HTTP ${result.status}`,
+      error: message,
       title,
       type: 'file',
     })
-    return `Failed: Status ${result.status}`
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : String(error)
-    console.error('[downloadFile] Download failed:', error)
-    if (downloadId) {
-      emitDownloadProgress({
-        id: downloadId,
-        state: 'error',
-        received: 0,
-        error: message,
-        title: customFilename || 'File download',
-        type: 'file',
-      })
-    }
     return `Download failed: ${message}`
   }
-  finally { if (browser) try { await browser.close() } catch { } }
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -888,11 +840,11 @@ export async function webSearch(args: Record<string, any>): Promise<string> {
 }
 
 // ══════════════════════════════════════════════════════════════════════════
-// ✅ TOOL 8: shopping_search — Daraz.pk (Playwright Scraping)
+// TOOL 8: assisted Daraz product search
 // ══════════════════════════════════════════════════════════════════════════
 export const SHOPPING_SEARCH_TOOL = {
   name: 'shopping_search',
-  description: 'Searches Daraz.pk for products and returns title, price, and link.',
+  description: 'Opens a Daraz product search in an isolated Chromux background tab and returns its accessibility snapshot. Stop if Daraz asks for login or shows a security block.',
   parameters: {
     type: 'OBJECT',
     properties: {
@@ -908,65 +860,16 @@ export async function shoppingSearch(args: Record<string, any>): Promise<string>
   if (!query) return 'No search query provided.'
   const count = Math.min(10, Math.max(1, Number(args?.count || 5)))
 
-  // ✅ Rate Limit: 1.5 second delay taake Daraz block na kare
-  await new Promise(r => setTimeout(r, 1500))
-
-  let browser: any = null
   try {
-    browser = await connectToExistingChrome()
-    const context = browser.contexts()[0] || await browser.newContext()
-    const page = await context.newPage()
-
-    console.log(`[shoppingSearch] Opening Daraz for: ${query}`)
-    // Daraz search page open karein
-    await page.goto(`https://www.daraz.pk/catalog/?q=${encodeURIComponent(query)}`, { 
-      waitUntil: 'domcontentloaded', 
-      timeout: 30000 
+    const url = `https://www.daraz.pk/catalog/?q=${encodeURIComponent(query)}`
+    const snapshot = await chromuxAutomation({
+      action: 'open',
+      session: 'agent-daraz-search',
+      url,
     })
-    await page.waitForTimeout(4000) // Wait for products to load
-
-    // ✅ Daraz ke naye layout se products scrape karein
-    const products = await page.evaluate((max: number) => {
-      const items: any[] = []
-      
-      // Daraz ke product cards ke selectors
-      const cards = document.querySelectorAll('div[data-qa-locator="product-item"]')
-      
-      for (const card of Array.from(cards)) {
-        if (items.length >= max) break
-        const titleEl = card.querySelector('div[class*="title"], a[class*="title"], [class*="name"]')
-        const priceEl = card.querySelector('span[class*="price"], [class*="price"]')
-        const linkEl = card.querySelector('a[href*="/products/"]')
-        
-        if (titleEl && priceEl) {
-          items.push({
-            title: titleEl.textContent?.trim() || 'Unknown',
-            price: priceEl.textContent?.trim() || 'N/A',
-            link: (linkEl as HTMLAnchorElement)?.href || ''
-          })
-        }
-      }
-      return items
-    }, count)
-
-    await page.close()
-
-    if (products.length > 0) {
-      let out = `Products found on Daraz for "${query}":\n`
-      products.forEach((p: any, i: number) => {
-        out += `\n${i + 1}. ${p.title}`
-        out += `\n   💰 Price: ${p.price}`
-        if (p.link) out += `\n   🔗 Link: ${p.link}`
-      })
-      return out
-    }
-
-    return `Daraz par "${query}" ke liye koi product nahi mila.`
-
-  } catch (e: any) {
-    console.error('[shoppingSearch] Error:', e)
-    return `Shopping search failed: ${e.message}`
-  } finally {
-    if (browser) try { await browser.close() } catch { }
+    return `Daraz search opened in a background Chromux tab. Review up to ${count} visible results from this snapshot; stop if a security block appears:\n${snapshot}`
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    return `Shopping search could not be opened: ${message}`
   }
 }

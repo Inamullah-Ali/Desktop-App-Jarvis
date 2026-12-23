@@ -612,6 +612,19 @@ export async function openApp(
   )
 }
 
+export const CLOSE_BACKGROUND_APPS_TOOL = {
+  name: 'close_background_apps',
+  description:
+    'After the user has explicitly confirmed the current high-RAM cleanup question, ' +
+    'gracefully closes visible background desktop apps while preserving the active app. ' +
+    'Never force-terminates a process.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {},
+    required: [],
+  },
+}
+
 export async function listOpenApps(): Promise<string> {
   if (os.platform() !== 'win32') {
     return `list_open_apps currently supports Windows only. Detected: ${os.platform()}`
@@ -728,6 +741,61 @@ function summarizeAppClosures(results: (OpenDesktopApp & PowerShellCloseResult)[
   ].join('\n')
 }
 
+async function getForegroundProcessNameForSafety(): Promise<string> {
+  const script = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class JarviceCloseForegroundWindow {
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr handle, out uint processId);
+}
+'@
+$handle = [JarviceCloseForegroundWindow]::GetForegroundWindow()
+if ($handle -eq [IntPtr]::Zero) { throw 'No foreground window is available.' }
+$processId = [uint32]0
+[void][JarviceCloseForegroundWindow]::GetWindowThreadProcessId($handle, [ref]$processId)
+$process = Get-Process -Id $processId -ErrorAction Stop
+[pscustomobject]@{ processName = $process.ProcessName } | ConvertTo-Json -Compress
+  `.trim()
+  const parsed: unknown = JSON.parse(await runPowerShell(script))
+  if (!parsed || typeof parsed !== 'object' || typeof (parsed as Record<string, unknown>).processName !== 'string') {
+    throw new Error('Windows returned an invalid foreground-process name.')
+  }
+  return ((parsed as Record<string, string>).processName).toLowerCase().replace(/\.exe$/, '')
+}
+
+export async function closeBackgroundApps(protectedProcessNameAtPrompt = ''): Promise<string> {
+  if (os.platform() !== 'win32') {
+    return `close_background_apps currently supports Windows only. Detected: ${os.platform()}`
+  }
+
+  const activeProcessName = await getForegroundProcessNameForSafety()
+  const promptProcessName = protectedProcessNameAtPrompt.toLowerCase().replace(/\.exe$/, '')
+  const protectedProcesses = new Set([
+    'explorer', 'taskmgr', 'dwm', 'lockapp', 'logonui', 'systemsettings',
+    'securityhealthservice', 'securityhealthsystray', 'shellexperiencehost',
+  ])
+  const apps = await getOpenDesktopApps()
+  const backgroundApps = [...new Map(
+    apps
+      .filter((app) => {
+        const processName = app.processName.toLowerCase().replace(/\.exe$/, '')
+        return processName !== activeProcessName
+          && processName !== promptProcessName
+          && !protectedProcesses.has(processName)
+      })
+      .map((app) => [app.processId, app]),
+  ).values()]
+  if (backgroundApps.length === 0) return 'Koi safe-to-close background desktop app nahi mili.'
+
+  const results = await closeVisibleApps(backgroundApps)
+  return summarizeAppClosures(results)
+}
+
 function quotePowerShell(value: string): string {
   return `'${value.replace(/'/g, "''")}'`
 }
@@ -811,7 +879,7 @@ export async function closeApp(args: Record<string, any>): Promise<string> {
   }
   const normalized = normalizeAppName(appName)
   if (normalized.startsWith(URL_PREFIX)) {
-    return `${appName} website hai, desktop app nahi. Browser tab band karne ke liye browser_control use karo.`
+    return `${appName} website hai, desktop app nahi. Browser tab band karne ke liye chromux_automation ka close action usi tab session ke saath use karo.`
   }
 
   const isUwpApp = normalized.startsWith('__UWP__')

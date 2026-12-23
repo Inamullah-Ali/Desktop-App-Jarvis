@@ -82,7 +82,8 @@ interface JarvisAPI {
   getChatProvider(): Promise<'gemini' | 'openai' | null>
   getAssistantName(): Promise<string>
   getUserName(): Promise<string>
-  saveAssistant(a: string, u: string): Promise<boolean>
+  getLiveCharacterNames(): Promise<{ boy: string; girl: string }>
+  saveAssistant(a: string, u: string, boy: string, girl: string): Promise<boolean>
   getVoice(): Promise<string>
   getVoices(): Promise<string[]>
   saveVoice(v: string): Promise<boolean>
@@ -90,6 +91,14 @@ interface JarvisAPI {
   // TTS in text chat
   getTtsInTextChat(): Promise<boolean>
   saveTtsInTextChat(enabled: boolean): Promise<boolean>
+  getProactiveAiEnabled(): Promise<boolean>
+  saveProactiveAiEnabled(enabled: boolean): Promise<boolean>
+  onProactiveMessage(callback: (message: {
+    text: string
+    character: 'boy' | 'girl'
+    audioBase64?: string
+    sampleRate: number
+  }) => void): () => void
   getDownloadHistory(): Promise<any[]>
   saveDownloadHistory(history: any[]): Promise<boolean>
 
@@ -145,75 +154,28 @@ interface JarvisAPI {
     status: 'started' | 'running' | 'step' | 'restored'
     toolName?: string
     message: string
-    request?: string
-    employeeDone?: boolean
-    employeeError?: boolean
-    codePreview?: {
-      filePath: string
-      content: string
-      truncated: boolean
-    }
-  }) => void): () => void
-  getAgentStates(): Promise<{
-    id: string
-    name: string
-    role: string
-    status: 'idle' | 'working' | 'cancelling' | 'done' | 'error' | 'cancelled'
-    currentTask: string | null
-    progress: number
-    taskId: string | null
-    message: string
-    updatedAt: number
-  }[]>
-  onAgentStateUpdate(callback: (state: {
-    id: string
-    name: string
-    role: string
-    status: 'idle' | 'working' | 'cancelling' | 'done' | 'error' | 'cancelled'
-    currentTask: string | null
-    progress: number
-    taskId: string | null
-    message: string
-    updatedAt: number
-  }) => void): () => void
-  onAgentTaskCompleted(callback: (completion: {
-    state: {
-      id: string
-      name: string
-      role: string
-      status: 'idle' | 'working' | 'cancelling' | 'done' | 'error' | 'cancelled'
-      currentTask: string | null
-      progress: number
-      taskId: string | null
-      message: string
-      updatedAt: number
-    }
-    result?: string
-    error?: string
-  }) => void): () => void
-  onSystemAgentCompleted(callback: (notification: {
-    agentId: string
-    name: string
-    status: 'done' | 'error' | 'cancelled'
-    message: string
   }) => void): () => void
   chatAcknowledgmentPlayed(id: string): void
   chatSend(message: string): Promise<any>
-  chatSendVision(message: string, source: 'screen' | 'camera', imageBase64: string): Promise<any>
+  chatSendVision(message: string, source: 'screen', imageBase64: string): Promise<any>
   chatHistory(): Promise<any[]>
   onChatHistoryRestored(callback: (history: any[]) => void): () => void
+  onWebAutomationStatus(callback: (message: string) => void): () => void
   chatClear(): Promise<boolean>
   chatSendVoice(): Promise<{ ok: boolean; error?: string }>
+  chatSwitchCharacter(text: string): Promise<{ matched: boolean; switched: boolean; error?: string }>
   chatStopVoice(): Promise<{ ok: boolean }>
-  setVisionPermission(source: 'screen' | 'camera', enabled: boolean): Promise<void>
-  resolveVisionRequest(requestId: string, source: 'screen' | 'camera', frames?: string[], error?: string): Promise<boolean>
+  setVisionPermission(source: 'screen', enabled: boolean): Promise<void>
+  resolveVisionRequest(requestId: string, source: 'screen', frames?: string[], error?: string): Promise<boolean>
   sendVoiceAudio(audio: ArrayBuffer): void
-  sendVisionFrame(source: 'screen' | 'camera', imageBase64: string): Promise<void>
+  sendVisionFrame(source: 'screen', imageBase64: string): Promise<void>
   onVoiceChatEvent(callback: (event:
     | { type: 'status'; status: 'connecting' | 'listening' | 'speaking' | 'fallback' | 'idle' }
+    | { type: 'active-character'; character: 'boy' | 'girl'; name: string }
+    | { type: 'character-switch-error'; message: string }
     | { type: 'transcription'; role: 'user' | 'assistant'; text: string }
     | { type: 'audio'; data: string; sampleRate: number }
-    | { type: 'vision-request'; requestId: string; source: 'screen' | 'camera' }
+    | { type: 'vision-request'; requestId: string; source: 'screen' }
     | { type: 'interrupt' }
     | { type: 'error'; message: string }
   ) => void): () => void

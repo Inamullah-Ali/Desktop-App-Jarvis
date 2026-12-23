@@ -4,6 +4,7 @@ import {
   BrowserWindow,
   dialog,
   ipcMain,
+  powerMonitor,
   session,
   desktopCapturer,
   screen,
@@ -13,45 +14,47 @@ import {
   nativeImage,
   type WebContents,
 } from 'electron'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import { chatSession, executeToolWithProgress, type DesktopTaskProgress } from './core/chatSession'
-import {
-  agentManager,
-  type AgentState,
-  type AgentTaskCompletion,
-} from './core/agentManager'
 import { geminiAudioToTextStream } from './core/geminiAudio'
 import {
   sendGeminiLiveMicrophoneAudio,
   sendGeminiLiveVisionFrame,
+  sendGeminiLiveProactivePrompt,
   resolveGeminiLiveVisionRequest,
-  notifyGeminiLiveOfAgentCompletion,
   setGeminiLiveVisionPermission,
   startGeminiLiveVoiceChat,
+  getActiveGeminiLiveCharacter,
+  switchGeminiLiveCharacterFromText,
   stopGeminiLiveVoiceChat,
+  updateGeminiLiveCharacterNames,
 } from './core/geminiLive'
 import type { VoiceChatEvent } from './core/geminiLive'
 import {
   sendOpenAILiveMicrophoneAudio,
   sendOpenAILiveVisionFrame,
+  sendOpenAILiveProactivePrompt,
   resolveOpenAILiveVisionRequest,
   setOpenAILiveVisionPermission,
   startOpenAILiveVoiceChat,
   stopOpenAILiveVoiceChat,
 } from './core/openaiLive'
 import { geminiTextToSpeech } from './core/tts'
-import { startSystemMonitor } from './actions/systemMonitor'
+import { setHighRamUsageHandler, startSystemMonitor } from './actions/systemMonitor'
 import {
   getTtsInTextChat, saveTtsInTextChat,
+  getProactiveAiEnabled, saveProactiveAiEnabled,
+  getProactiveAiLastTriggeredAt, saveProactiveAiLastTriggeredAt,
   getCommandPrefix, saveCommandPrefix,
   getVoiceProfile, saveVoiceProfile,
   setConfigAccount,
-  getConfigAccountUserId,
+  getGeminiKey,
   addGeminiApiConfiguration,
   activateGeminiApiConfiguration,
   classifyGeminiApiError,
@@ -78,7 +81,7 @@ import { geminiText, geminiJson, testGeminiApiKey, resetGeminiModelCooldowns, FA
 import { callLlm, callLlmText, getLlmProvider } from './core/llmClient'
 import {
   saveApiKeys, getOpenAIKey, saveOpenAIKey, getChatProvider, isConfigured,
-  getAssistantName, getUserName, saveAssistantConfig,
+  getAssistantName, getUserName, getLiveCharacterNames, saveAssistantConfig,
   getVoice, saveVoice, AVAILABLE_VOICES,
 } from './core/configManager'
 
@@ -95,6 +98,20 @@ import {
 import { setReminderAccount } from './actions/reminder'
 import { getSoxExecutablePath } from './core/pathManager'
 import { stopTarsierMcp } from './actions/tarsier'
+import { getWeather } from './actions/weather'
+import {
+  approveRamCleanupForReply,
+  armRamCleanupConfirmation,
+  claimDailyAwarenessEvent,
+  clearRamCleanupConfirmation,
+  formatForegroundApp,
+  getActiveProcessName,
+  getDailyRoutineSuggestion,
+  getSystemAwarenessContext,
+  recordForegroundProcess,
+  setSystemAwarenessAccount,
+  updateContinuousScreenTime,
+} from './core/systemAwareness'
 import { clearAiTerminal, getAiTerminalState, setAiTerminalVisible } from './core/aiTerminal'
 import { executeCommand } from './core/commandRunner'
 import { getAutoStartSettings, setAutoStartEnabled } from './core/autoStart'
@@ -110,8 +127,47 @@ import { db } from './core/firebase'
 import { networkInterfaces } from 'node:os'
 
 let heartbeatInterval: NodeJS.Timeout | null = null
+let proactiveMonitorInterval: NodeJS.Timeout | null = null
+let backspaceMonitorProcess: ReturnType<typeof spawn> | null = null
 let activeDesktopUserId: string | null = null
 let accountRestoreVersion = 0
+let previousForegroundProcess = ''
+let idleTriggerHandled = false
+let proactiveRequestInFlight = false
+let proactiveMonitorError = ''
+let lateNightSecondReminder: NodeJS.Timeout | null = null
+let lateNightFirstReminderDay = ''
+let weatherCheckDay = ''
+let weatherSuggestionDay = ''
+let pendingHighRamUsageValue = 0
+let pendingScreenTimeReminder = false
+const PROACTIVE_POLL_INTERVAL_MS = 3_000
+const PROACTIVE_IDLE_THRESHOLD_SECONDS = 10 * 60
+const PROACTIVE_COOLDOWN_MS = 15 * 60 * 1000
+const LATE_NIGHT_SECOND_DELAY_MS = 5 * 60 * 1000
+const execFileAsync = promisify(execFile)
+const foregroundProcessScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class JarviceForegroundWindow {
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr handle, out uint processId);
+}
+'@
+$handle = [JarviceForegroundWindow]::GetForegroundWindow()
+$processName = ''
+if ($handle -ne [IntPtr]::Zero) {
+    $processId = [uint32]0
+    [void][JarviceForegroundWindow]::GetWindowThreadProcessId($handle, [ref]$processId)
+    $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
+    if ($process) { $processName = $process.ProcessName }
+}
+[pscustomobject]@{ processName = $processName } | ConvertTo-Json -Compress
+`
 const remoteControlToken = randomBytes(32).toString('hex')
 const pendingChatAcknowledgments = new Map<string, {
   senderId: number
@@ -119,6 +175,390 @@ const pendingChatAcknowledgments = new Map<string, {
   timeout: NodeJS.Timeout
 }>()
 const selectedScreenSources = new Map<number, string>()
+
+async function getForegroundProcessName(): Promise<string> {
+  const { stdout } = await execFileAsync(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-Command', foregroundProcessScript],
+    { windowsHide: true, timeout: 10_000, maxBuffer: 16 * 1024 },
+  )
+  const parsed: unknown = JSON.parse(String(stdout).trim())
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Foreground-window probe returned invalid data.')
+  }
+  const processName = (parsed as Record<string, unknown>).processName
+  if (typeof processName !== 'string') throw new Error('Foreground-window probe omitted the process name.')
+  return processName.trim()
+}
+
+function getForegroundAppLabel(processName: string): string {
+  return formatForegroundApp(processName)
+}
+
+function isVsCodeProcess(processName: string): boolean {
+  const normalized = processName.toLowerCase().replace(/\.exe$/, '')
+  return normalized === 'code' || normalized === 'code-insiders'
+}
+
+function getLocalDayKey(timestamp = Date.now()): string {
+  const date = new Date(timestamp)
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+type ProactiveKind =
+  | 'idle'
+  | 'vscode-to-chrome'
+  | 'high-ram'
+  | 'frustration'
+  | 'screen-time'
+  | 'late-night-first'
+  | 'late-night-second'
+  | 'weather'
+  | 'routine'
+
+async function runProactiveTrigger(
+  kind: ProactiveKind,
+  activeApp: string,
+  options: { bypassCooldown?: boolean; detail?: string } = {},
+): Promise<void> {
+  if (
+    proactiveRequestInFlight
+    || !getProactiveAiEnabled()
+    || !activeDesktopUserId
+    || !isConfigured()
+    || !win
+    || win.isDestroyed()
+  ) return
+
+  const triggeredAt = Date.now()
+  if (!options.bypassCooldown && triggeredAt - getProactiveAiLastTriggeredAt() < PROACTIVE_COOLDOWN_MS) return
+  proactiveRequestInFlight = true
+  const accountId = activeDesktopUserId
+  const protectedProcessAtTrigger = getActiveProcessName()
+
+  try {
+    saveProactiveAiLastTriggeredAt(triggeredAt)
+    const activeCharacter = getActiveGeminiLiveCharacter()
+    const prompts: Record<ProactiveKind, string> = {
+      idle: `The user has been quiet for 10 minutes and the foreground app is ${activeApp}. Gently start a natural conversation or offer help without assuming what is on screen.`,
+      'vscode-to-chrome': 'The user switched from VS Code to Chrome. Casually ask if they are taking a break or researching something; do not assume why.',
+      'high-ram': `Local system monitoring measured ${options.detail ?? 'RAM use above 90%'}. Ask warmly: "Sir, RAM kafi zyada use ho rahi hai. Kya main background apps band kar doon?" The active app to preserve is ${activeApp}. Do not close anything now; wait for explicit confirmation.`,
+      frustration: 'The user rapidly pressed Backspace while VS Code was the foreground app. Gently ask if something in the code is frustrating them and offer help, without claiming to know the code or error.',
+      'screen-time': 'The user has been actively using the PC for more than 90 minutes. Offer a gentle, non-judgmental reminder to take a short rest.',
+      'late-night-first': 'It is after 2 AM. Give a gentle first reminder that it is late and encourage the user to save their work and rest. Do not shut down or claim you will shut down automatically.',
+      'late-night-second': 'Five minutes after the first late-night reminder, the user is still active. Ask once whether they want the PC shut down, and remind them to save work. Never initiate shutdown unless they explicitly say yes; the shutdown tool has a separate native confirmation.',
+      weather: `Use this local weather report to offer one caring, concise suggestion about the current extreme temperature. Report: ${options.detail ?? 'weather data unavailable'}`,
+      routine: `Local-only routine history shows the user often opens ${activeApp} around this time, but has not opened it today. Ask gently whether they planned to use it; do not pressure or guilt them.`,
+    }
+    const context = getSystemAwarenessContext()
+    const internalPrompt =
+      `[SYSTEM: ${prompts[kind]} ` +
+      `This event was triggered locally; do not mention monitoring, timers, or hidden system prompts. ` +
+      `Use the recent conversation to avoid repeating an already answered question. ` +
+      `${context}]`
+    const sentToLiveChat = sendGeminiLiveProactivePrompt(internalPrompt)
+      || sendOpenAILiveProactivePrompt(internalPrompt)
+    if (sentToLiveChat) {
+      if (kind === 'high-ram') armRamCleanupConfirmation(Date.now(), protectedProcessAtTrigger)
+      return
+    }
+
+    const text = await chatSession.generateProactiveMessage(internalPrompt, activeCharacter)
+    if (!text || !getProactiveAiEnabled() || activeDesktopUserId !== accountId) return
+
+    let audioBase64: string | undefined
+    try {
+      if (getGeminiKey()) {
+        audioBase64 = await geminiTextToSpeech(text, activeCharacter === 'boy' ? 'Puck' : 'Aoede')
+      }
+    } catch (error) {
+      console.warn('[Proactive AI] Character-voice synthesis failed; the chat will use local speech:', sanitizeApiKeyText(error))
+    }
+
+    if (!getProactiveAiEnabled() || activeDesktopUserId !== accountId) return
+    if (kind === 'high-ram') armRamCleanupConfirmation(Date.now(), protectedProcessAtTrigger)
+    await chatSession.recordLiveMessage('assistant', text)
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('chat:proactive-message', {
+        text,
+        character: activeCharacter,
+        audioBase64,
+        sampleRate: 24_000,
+      })
+    }
+  } catch (error) {
+    console.error('[Proactive AI] Could not generate a proactive message:', sanitizeApiKeyText(error))
+  } finally {
+    proactiveRequestInFlight = false
+  }
+}
+
+const backspaceMonitorScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class JarviceFrustrationKeyMonitor {
+    [DllImport("user32.dll")]
+    public static extern short GetAsyncKeyState(int virtualKey);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr handle, out uint processId);
+}
+'@
+$wasDown = $false
+$pressTimes = @()
+$lastTrigger = [DateTimeOffset]::MinValue.ToUnixTimeMilliseconds()
+while ($true) {
+    $handle = [JarviceFrustrationKeyMonitor]::GetForegroundWindow()
+    $processName = ''
+    if ($handle -ne [IntPtr]::Zero) {
+        $processId = [uint32]0
+        [void][JarviceFrustrationKeyMonitor]::GetWindowThreadProcessId($handle, [ref]$processId)
+        $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
+        if ($process) { $processName = $process.ProcessName.ToLowerInvariant() }
+    }
+    if ($processName -eq 'code' -or $processName -eq 'code-insiders') {
+        $isDown = (([JarviceFrustrationKeyMonitor]::GetAsyncKeyState(0x08) -band 0x8000) -ne 0)
+        if ($isDown -and -not $wasDown) {
+            $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            $pressTimes += $now
+            $pressTimes = @($pressTimes | Where-Object { $_ -ge ($now - 2000) })
+            if ($pressTimes.Count -ge 3 -and ($now - $lastTrigger) -ge 30000) {
+                [Console]::Out.WriteLine('BACKSPACE_BURST')
+                [Console]::Out.Flush()
+                $lastTrigger = $now
+                $pressTimes = @()
+            }
+        }
+        $wasDown = $isDown
+    } else {
+        $wasDown = $false
+        $pressTimes = @()
+    }
+    Start-Sleep -Milliseconds 100
+}
+`
+
+function stopBackspaceMonitor(): void {
+  if (!backspaceMonitorProcess) return
+  backspaceMonitorProcess.kill()
+  backspaceMonitorProcess = null
+}
+
+function startBackspaceMonitor(): void {
+  if (backspaceMonitorProcess || process.platform !== 'win32') return
+  const child = spawn('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', backspaceMonitorScript,
+  ], {
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  backspaceMonitorProcess = child
+  let outputBuffer = ''
+  child.stdout?.setEncoding('utf8')
+  child.stdout?.on('data', (chunk: string) => {
+    outputBuffer += chunk
+    const lines = outputBuffer.split(/\r?\n/)
+    outputBuffer = lines.pop() ?? ''
+    for (const line of lines) {
+      if (line.trim() === 'BACKSPACE_BURST') {
+        void runProactiveTrigger('frustration', 'VS Code')
+      }
+    }
+  })
+  child.stderr?.on('data', (chunk: Buffer | string) => {
+    const message = String(chunk).trim()
+    if (message) console.error('[SystemAwareness] Backspace monitor error:', message)
+  })
+  child.on('error', (error) => {
+    if (backspaceMonitorProcess === child) backspaceMonitorProcess = null
+    console.error('[SystemAwareness] Could not start local Backspace monitoring:', error)
+  })
+  child.on('close', (code) => {
+    if (backspaceMonitorProcess === child) backspaceMonitorProcess = null
+    if (code && getProactiveAiEnabled()) {
+      console.error(`[SystemAwareness] Backspace monitor exited with code ${code}.`)
+    }
+  })
+}
+
+function scheduleLateNightSecondReminder(day: string): void {
+  if (lateNightSecondReminder) clearTimeout(lateNightSecondReminder)
+  lateNightSecondReminder = setTimeout(() => {
+    lateNightSecondReminder = null
+    const activeProcess = getActiveProcessName()
+    const idleSeconds = powerMonitor.getSystemIdleTime()
+    const locked = powerMonitor.getSystemIdleState(30) === 'locked'
+    if (
+      day === getLocalDayKey()
+      && activeProcess
+      && idleSeconds < 5 * 60
+      && !locked
+    ) {
+      void runProactiveTrigger('late-night-second', getForegroundAppLabel(activeProcess), { bypassCooldown: true })
+    }
+  }, LATE_NIGHT_SECOND_DELAY_MS)
+}
+
+async function checkLocalWeather(now = Date.now()): Promise<void> {
+  const date = new Date(now)
+  const today = getLocalDayKey(now)
+  if (date.getHours() < 9 || weatherCheckDay === today || !activeDesktopUserId) return
+  weatherCheckDay = today
+
+  const savedCity = loadMemory().identity?.city?.value
+  if (typeof savedCity !== 'string' || !savedCity.trim()) return
+
+  try {
+    const report = await getWeather({ city: savedCity.trim(), format: 'full' })
+    const temperature = /Temperature:\s*(-?\d+(?:\.\d+)?)°C/i.exec(report)
+    if (!temperature) {
+      console.warn('[SystemAwareness] Saved-city weather report did not include a temperature.')
+      return
+    }
+    const celsius = Number(temperature[1])
+    if ((celsius >= 35 || celsius <= 0) && weatherSuggestionDay !== today && claimDailyAwarenessEvent('weather', now)) {
+      weatherSuggestionDay = today
+      void runProactiveTrigger(
+        'weather',
+        getForegroundAppLabel(getActiveProcessName()),
+        { detail: `${savedCity.trim()}, ${celsius} degrees Celsius` },
+      )
+    }
+  } catch (error) {
+    console.error('[SystemAwareness] Could not check local saved-city weather:', error)
+  }
+}
+
+async function checkProactiveTriggers(): Promise<void> {
+  if (process.platform !== 'win32' || !activeDesktopUserId) {
+    previousForegroundProcess = ''
+    idleTriggerHandled = false
+    stopBackspaceMonitor()
+    return
+  }
+
+  try {
+    const processName = await getForegroundProcessName()
+    proactiveMonitorError = ''
+    const switched = recordForegroundProcess(processName)
+    const idleSeconds = powerMonitor.getSystemIdleTime()
+    const locked = powerMonitor.getSystemIdleState(30) === 'locked'
+    const screenTime = updateContinuousScreenTime(idleSeconds, locked)
+    if (screenTime.thresholdReached) pendingScreenTimeReminder = true
+    if (screenTime.seconds === 0) pendingScreenTimeReminder = false
+
+    if (!processName || ['logonui', 'lockapp', 'scrnsave'].includes(processName.toLowerCase())) {
+      previousForegroundProcess = processName
+      idleTriggerHandled = false
+      return
+    }
+
+    const proactiveEnabled = getProactiveAiEnabled()
+    if (!proactiveEnabled) {
+      stopBackspaceMonitor()
+      previousForegroundProcess = processName
+      idleTriggerHandled = false
+      return
+    }
+    startBackspaceMonitor()
+    if (
+      pendingHighRamUsageValue > 0
+      && !proactiveRequestInFlight
+      && Date.now() - getProactiveAiLastTriggeredAt() >= PROACTIVE_COOLDOWN_MS
+    ) {
+      dispatchHighRamAlert(pendingHighRamUsageValue)
+    }
+    if (
+      pendingScreenTimeReminder
+      && !proactiveRequestInFlight
+      && Date.now() - getProactiveAiLastTriggeredAt() >= PROACTIVE_COOLDOWN_MS
+    ) {
+      pendingScreenTimeReminder = false
+      void runProactiveTrigger('screen-time', getForegroundAppLabel(processName))
+    }
+
+    const wasVsCode = isVsCodeProcess(previousForegroundProcess)
+    const switchedToChrome = wasVsCode && processName.toLowerCase().replace(/\.exe$/, '') === 'chrome'
+    if (locked) return
+    if (idleSeconds < PROACTIVE_IDLE_THRESHOLD_SECONDS) idleTriggerHandled = false
+
+    if (switchedToChrome) {
+      void runProactiveTrigger('vscode-to-chrome', 'Chrome')
+    } else if (
+      idleSeconds >= PROACTIVE_IDLE_THRESHOLD_SECONDS
+      && !idleTriggerHandled
+      && Date.now() - getProactiveAiLastTriggeredAt() >= PROACTIVE_COOLDOWN_MS
+    ) {
+      const activeApp = getForegroundAppLabel(processName)
+      idleTriggerHandled = true
+      void runProactiveTrigger('idle', activeApp)
+    }
+
+    if (switched) {
+      const routineApp = getDailyRoutineSuggestion()
+      if (routineApp) void runProactiveTrigger('routine', routineApp)
+    }
+
+    const now = new Date()
+    const day = getLocalDayKey()
+    if (
+      now.getHours() >= 2
+      && now.getHours() < 5
+      && lateNightFirstReminderDay !== day
+      && idleSeconds < 5 * 60
+      && Date.now() - getProactiveAiLastTriggeredAt() >= PROACTIVE_COOLDOWN_MS
+      && claimDailyAwarenessEvent('late-night-first')
+    ) {
+      lateNightFirstReminderDay = day
+      scheduleLateNightSecondReminder(day)
+      void runProactiveTrigger('late-night-first', getForegroundAppLabel(processName))
+    }
+
+    void checkLocalWeather()
+    previousForegroundProcess = processName
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (message !== proactiveMonitorError) {
+      console.error('[Proactive AI] Could not inspect the active window:', message)
+      proactiveMonitorError = message
+    }
+  }
+}
+
+function startProactiveMonitor(): void {
+  if (proactiveMonitorInterval || process.platform !== 'win32') return
+  proactiveMonitorInterval = setInterval(() => { void checkProactiveTriggers() }, PROACTIVE_POLL_INTERVAL_MS)
+  void checkProactiveTriggers()
+}
+
+function dispatchHighRamAlert(value: number): void {
+  if (value <= 0) {
+    pendingHighRamUsageValue = 0
+    return
+  }
+  if (!activeDesktopUserId || !getProactiveAiEnabled() || !isConfigured()) {
+    pendingHighRamUsageValue = value
+    return
+  }
+  if (
+    proactiveRequestInFlight
+    || Date.now() - getProactiveAiLastTriggeredAt() < PROACTIVE_COOLDOWN_MS
+  ) {
+    pendingHighRamUsageValue = value
+    return
+  }
+  pendingHighRamUsageValue = 0
+  const activeProcess = getActiveProcessName()
+  void runProactiveTrigger(
+    'high-ram',
+    activeProcess ? getForegroundAppLabel(activeProcess) : 'the currently active app',
+    { detail: `${value.toFixed(1)}% RAM usage` },
+  )
+}
+
 async function syncAccountMemoryToFirestore(userId: string): Promise<void> {
   const memory = loadMemoryForSync()
   await setDoc(doc(db, 'brains', userId), {
@@ -200,6 +640,15 @@ let setCurrentDeviceOffline: (() => Promise<void>) | null = null
 let allowQuitAfterOfflineSync = false
 
 app.on('before-quit', (event) => {
+  if (proactiveMonitorInterval) {
+    clearInterval(proactiveMonitorInterval)
+    proactiveMonitorInterval = null
+  }
+  if (lateNightSecondReminder) {
+    clearTimeout(lateNightSecondReminder)
+    lateNightSecondReminder = null
+  }
+  stopBackspaceMonitor()
   stopGeminiLiveVoiceChat()
   stopTarsierMcp()
   stopInteractiveTerminal()
@@ -345,39 +794,6 @@ if (!hasSingleInstanceLock) {
     win.focus()
   })
 }
-
-agentManager.on('state-update', (state: AgentState) => {
-  const accountId = agentManager.getAgentAccountId(state.id)
-  if (accountId && accountId !== getConfigAccountUserId()) return
-  if (win && !win.isDestroyed()) win.webContents.send('agent:state-update', state)
-})
-
-agentManager.on('task-completed', (completion: AgentTaskCompletion) => {
-  if (
-    completion.accountId
-    && completion.accountId !== getConfigAccountUserId()
-  ) return
-  if (!win || win.isDestroyed()) return
-  const { accountId, ...publicCompletion } = completion
-  win.webContents.send('agent:task-completed', publicCompletion)
-  win.webContents.send('system:agent-completed', {
-    agentId: completion.state.id,
-    name: completion.state.name,
-    status: completion.state.status,
-    message: completion.state.status === 'cancelled'
-      ? `${completion.state.name} background task was cancelled.`
-      : completion.error ?? `${completion.state.name} finished its background task.`,
-  })
-  if (
-    completion.state.id === 'ecc'
-    && accountId
-    && accountId === getConfigAccountUserId()
-  ) {
-    notifyGeminiLiveOfAgentCompletion(
-      `${completion.state.name} background coding task ${completion.state.status}. Call get_ecc_task_status and accurately tell the user the current result. Do not start or restart the task.`,
-    )
-  }
-})
 
 async function openGoogleSignInUrl(url: string): Promise<void> {
   if (process.platform === 'win32') {
@@ -621,8 +1037,8 @@ function isTrustedAppMediaRequest(webContents: WebContents, requestingUrl: strin
   }
 }
 
-function parseVisionFrame(source: unknown, data: unknown): { source: 'screen' | 'camera'; data: string } {
-  if (source !== 'screen' && source !== 'camera') throw new Error('Unsupported vision source.')
+function parseVisionFrame(source: unknown, data: unknown): { source: 'screen'; data: string } {
+  if (source !== 'screen') throw new Error('Unsupported vision source.')
   if (
     typeof data !== 'string'
     || data.length === 0
@@ -804,11 +1220,6 @@ function registerIpcHandlers() {
     return result
   })
 
-  ipcMain.handle('agent:get-states', (event) => {
-    if (event.sender !== win?.webContents) throw new Error('Unauthorized agent-state request.')
-    return agentManager.getAgentStates(getConfigAccountUserId())
-  })
-
   ipcMain.handle('setup:check', (event) => {
     if (event.sender !== win?.webContents) throw new Error('Unauthorized setup request.')
     return true
@@ -907,7 +1318,12 @@ function registerIpcHandlers() {
   ipcMain.handle('config:get-chat-provider', () => getChatProvider())
   ipcMain.handle('config:get-assistant-name', () => getAssistantName())
   ipcMain.handle('config:get-user-name', () => getUserName())
-  ipcMain.handle('config:save-assistant', (_e, a: string, u: string) => { saveAssistantConfig(a, u); return true })
+  ipcMain.handle('config:get-live-character-names', () => getLiveCharacterNames())
+  ipcMain.handle('config:save-assistant', (_e, a: string, u: string, boy: string, girl: string) => {
+    saveAssistantConfig(a, u, boy, girl)
+    updateGeminiLiveCharacterNames(getLiveCharacterNames())
+    return true
+  })
   ipcMain.handle('config:get-voice', () => getVoice())
   ipcMain.handle('config:get-voices', () => AVAILABLE_VOICES)
   ipcMain.handle('config:save-voice', (_e, v: string) => { saveVoice(v); return true })
@@ -921,7 +1337,19 @@ function registerIpcHandlers() {
 
   ipcMain.handle('config:get-tts-text-chat', () => getTtsInTextChat())
   ipcMain.handle('config:save-tts-text-chat', (_e, enabled: boolean) => { saveTtsInTextChat(enabled); return true })
-
+  ipcMain.handle('config:get-proactive-ai', () => getProactiveAiEnabled())
+  ipcMain.handle('config:save-proactive-ai', (_e, enabled: unknown) => {
+    if (typeof enabled !== 'boolean') throw new Error('Proactive AI setting must be a boolean.')
+    saveProactiveAiEnabled(enabled)
+    if (enabled) startBackspaceMonitor()
+    else {
+      stopBackspaceMonitor()
+      if (lateNightSecondReminder) clearTimeout(lateNightSecondReminder)
+      lateNightSecondReminder = null
+    }
+    if (enabled && pendingHighRamUsageValue > 0) dispatchHighRamAlert(pendingHighRamUsageValue)
+    return getProactiveAiEnabled()
+  })
   ipcMain.handle('config:get-command-prefix', () => getCommandPrefix())
   ipcMain.handle('config:save-command-prefix', (_e, prefix: string) => {
     saveCommandPrefix(prefix)
@@ -943,36 +1371,51 @@ function registerIpcHandlers() {
   })
 
   ipcMain.handle('chat:send', async (event, message: string) => {
-    return await withDesktopTaskLifecycle(event.sender, (reportProgress) =>
-      chatSession.send(
-        message,
-        (ackText) => emitChatAcknowledgment(event.sender, ackText, false),
-        undefined,
-        reportProgress,
-      ))
+    const ramCleanupApproved = approveRamCleanupForReply(message)
+    try {
+      return await withDesktopTaskLifecycle(event.sender, (reportProgress) =>
+        chatSession.send(
+          message,
+          (ackText) => emitChatAcknowledgment(event.sender, ackText, false),
+          undefined,
+          reportProgress,
+        ))
+    } finally {
+      if (ramCleanupApproved) clearRamCleanupConfirmation()
+    }
   })
   ipcMain.handle('chat:send-vision', async (event, message: unknown, source: unknown, data: unknown) => {
     if (event.sender !== win?.webContents) throw new Error('Unauthorized vision chat request.')
     if (typeof message !== 'string' || !message.trim()) throw new Error('A text prompt is required with a vision image.')
     const frame = parseVisionFrame(source, data)
-    return await withDesktopTaskLifecycle(event.sender, (reportProgress) =>
-      chatSession.send(
-        message,
-        (ackText) => emitChatAcknowledgment(event.sender, ackText, false),
-        frame,
-        reportProgress,
-      ))
+    const ramCleanupApproved = approveRamCleanupForReply(message)
+    try {
+      return await withDesktopTaskLifecycle(event.sender, (reportProgress) =>
+        chatSession.send(
+          message,
+          (ackText) => emitChatAcknowledgment(event.sender, ackText, false),
+          frame,
+          reportProgress,
+        ))
+    } finally {
+      if (ramCleanupApproved) clearRamCleanupConfirmation()
+    }
   })
   ipcMain.handle('chat:history', () => chatSession.getHistory())
   ipcMain.handle('chat:clear', () => { chatSession.clearHistory(); return true })
 
   ipcMain.handle('chat:send-stream', async (event, message: string) => {
-    return await withDesktopTaskLifecycle(event.sender, (reportProgress) =>
-      chatSession.sendStream(
-        message,
-        (chunk, done) => { event.sender.send('chat:chunk', { chunk, done }) },
-        reportProgress,
-      ))
+    const ramCleanupApproved = approveRamCleanupForReply(message)
+    try {
+      return await withDesktopTaskLifecycle(event.sender, (reportProgress) =>
+        chatSession.sendStream(
+          message,
+          (chunk, done) => { event.sender.send('chat:chunk', { chunk, done }) },
+          reportProgress,
+        ))
+    } finally {
+      if (ramCleanupApproved) clearRamCleanupConfirmation()
+    }
   })
 
   ipcMain.handle('chat:send-voice', async (event) => {
@@ -996,7 +1439,7 @@ function registerIpcHandlers() {
         if (!key) throw new Error('No OpenAI API key configured.')
         await startOpenAILiveVoiceChat(key, emit, executeLiveTool, desktopTaskLifecycle.finish)
       } else if (provider === 'gemini') {
-        await startGeminiLiveVoiceChat(emit, executeLiveTool, desktopTaskLifecycle.finish)
+        await startGeminiLiveVoiceChat(emit, executeLiveTool, desktopTaskLifecycle.finish, getLiveCharacterNames())
       } else {
         throw new Error('Save a Gemini or OpenAI API key before starting Live Chat.')
       }
@@ -1012,9 +1455,16 @@ function registerIpcHandlers() {
     stopOpenAILiveVoiceChat()
     return { ok: true }
   })
+  ipcMain.handle('chat:switch-character', async (event, text: unknown) => {
+    if (event.sender !== win?.webContents) throw new Error('Unauthorized character switch request.')
+    if (typeof text !== 'string' || text.length > 2_000) {
+      throw new Error('Invalid character switch request.')
+    }
+    return switchGeminiLiveCharacterFromText(text)
+  })
   ipcMain.handle('chat:set-vision-permission', (event, source: unknown, enabled: unknown) => {
     if (event.sender !== win?.webContents) throw new Error('Unauthorized vision permission change.')
-    if ((source !== 'screen' && source !== 'camera') || typeof enabled !== 'boolean') {
+    if (source !== 'screen' || typeof enabled !== 'boolean') {
       throw new Error('Invalid vision permission.')
     }
     setGeminiLiveVisionPermission(source, enabled)
@@ -1029,7 +1479,7 @@ function registerIpcHandlers() {
     ) {
       throw new Error('Vision frames can only be returned from the Jarvis window.')
     }
-    if (typeof requestId !== 'string' || (source !== 'screen' && source !== 'camera')) {
+    if (typeof requestId !== 'string' || source !== 'screen') {
       throw new Error('Invalid vision response.')
     }
     if (typeof error === 'string' && error.trim()) {
@@ -1166,13 +1616,26 @@ function registerIpcHandlers() {
     chatSession.setAccount(nextUserId)
     setConfigAccount(nextUserId)
     setMemoryAccount(nextUserId)
+    setSystemAwarenessAccount(nextUserId)
     setDownloadHistoryAccount(nextUserId)
     setReminderAccount(nextUserId)
     setActiveNotificationUser(nextUserId)
     setRemoteControlUser(nextUserId, nextUserId ? remoteControlToken : null)
-
+    previousForegroundProcess = ''
+    idleTriggerHandled = false
+    lateNightFirstReminderDay = ''
+    weatherCheckDay = ''
+    weatherSuggestionDay = ''
+    pendingScreenTimeReminder = false
+    clearRamCleanupConfirmation()
+    if (previousUserId !== nextUserId) {
+      pendingHighRamUsageValue = 0
+      if (lateNightSecondReminder) clearTimeout(lateNightSecondReminder)
+      lateNightSecondReminder = null
+    }
     if (nextUserId) {
       setOnlineStatus(nextUserId, remoteControlToken)
+      if (pendingHighRamUsageValue > 0) dispatchHighRamAlert(pendingHighRamUsageValue)
 
       const memoryRestore = (async () => {
         try {
@@ -1274,8 +1737,10 @@ app.whenReady().then(() => {
   })
 
   startRemoteServer()
-  startSystemMonitor()
+  setHighRamUsageHandler(dispatchHighRamAlert)
   registerIpcHandlers()
   const startHidden = isStartup && createTray()
   createWindow(!startHidden)
+  startSystemMonitor()
+  startProactiveMonitor()
 })

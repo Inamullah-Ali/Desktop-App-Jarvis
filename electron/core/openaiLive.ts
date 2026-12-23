@@ -5,7 +5,7 @@ import { formatCompleteMemoryForPrompt, loadMemory } from '../memory/memoryManag
 import { buildSystemPrompt } from './promptBuilder'
 import type { VoiceChatEvent } from './geminiLive'
 
-type VisionSource = 'screen' | 'camera'
+type VisionSource = 'screen'
 type VisionResult = { frames: string[] } | { error: string }
 type PendingVisionRequest = {
   source: VisionSource
@@ -21,6 +21,7 @@ type LiveToolExecutor = (
 const INPUT_SAMPLE_RATE = 16_000
 const OUTPUT_SAMPLE_RATE = 16_000
 const STARTUP_TIMEOUT_MS = 30_000
+const LOCAL_EVENT_MARKER = '[JARVICE_LOCAL_EVENT]'
 
 const LIVE_VISION_TOOLS = [
   {
@@ -34,11 +35,6 @@ const LIVE_VISION_TOOLS = [
       },
       required: [],
     },
-  },
-  {
-    name: 'inspect_camera',
-    description: 'Inspect the camera when visual context is needed. Only use when camera access is enabled.',
-    parameters: { type: 'OBJECT', properties: {}, required: [] },
   },
 ]
 
@@ -86,7 +82,7 @@ function getLiveInstructions(): string {
       ? `\n\n${savedContext}\n\nUse saved Brain memory and previous conversation when relevant.`
       : '\n\nNo saved Brain facts or prior chat history were found for this account.')
     + '\n\nYou are in a live voice conversation. Keep spoken answers concise. Use available tools for desktop tasks. '
-    + 'Only inspect the screen or camera when the user asks or it is needed, and only if that source is enabled.'
+    + 'Only inspect the screen when the user asks or it is needed, and only if screen sharing is enabled.'
 }
 
 class OpenAILiveVoiceChat {
@@ -94,10 +90,11 @@ class OpenAILiveVoiceChat {
   private stopped = false
   private failed = false
   private started = false
+  private responseInProgress = false
   private pendingInputTranscript = ''
   private pendingOutputTranscript = ''
   private lastUserTranscript = ''
-  private readonly permissions: Record<VisionSource, boolean> = { screen: false, camera: false }
+  private readonly permissions: Record<VisionSource, boolean> = { screen: false }
   private readonly pendingVisionRequests = new Map<string, PendingVisionRequest>()
 
   constructor(
@@ -201,9 +198,30 @@ class OpenAILiveVoiceChat {
     })
   }
 
+  sendProactivePrompt(prompt: string): boolean {
+    if (
+      !this.started
+      || this.stopped
+      || this.failed
+      || this.responseInProgress
+      || this.pendingInputTranscript
+      || this.socket?.readyState !== WebSocket.OPEN
+    ) return false
+    this.send({
+      type: 'conversation.item.create',
+      item: {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: `${LOCAL_EVENT_MARKER} ${prompt}` }],
+      },
+    })
+    this.send({ type: 'response.create' })
+    return true
+  }
+
   sendVisionFrame(source: VisionSource, data: string): void {
     if (!this.started || this.stopped || this.failed) {
-      throw new Error('Start Live Chat before sharing a screen or camera.')
+      throw new Error('Start Live Chat before sharing a screen.')
     }
     if (!this.permissions[source]) throw new Error(`OpenAI ${source} access is off.`)
     this.send({
@@ -274,6 +292,7 @@ class OpenAILiveVoiceChat {
       return
     }
     if (event.type === 'input_audio_buffer.speech_started') {
+      this.responseInProgress = false
       this.emit({ type: 'interrupt' })
       this.emit({ type: 'status', status: 'listening' })
       return
@@ -312,7 +331,12 @@ class OpenAILiveVoiceChat {
       this.emit({ type: 'audio', data: event.delta, sampleRate: OUTPUT_SAMPLE_RATE })
       return
     }
+    if (event.type === 'response.created') {
+      this.responseInProgress = true
+      return
+    }
     if (event.type === 'response.done') {
+      this.responseInProgress = false
       const response = isRecord(event.response) ? event.response : null
       if (response && response.status !== 'completed') {
         const statusDetails = isRecord(response.status_details) ? response.status_details : null
@@ -357,9 +381,7 @@ class OpenAILiveVoiceChat {
           throw new Error(`OpenAI Live returned invalid arguments for '${name}': ${String(error)}`)
         }
 
-        const source = name === 'inspect_screen' && typeof args.query !== 'string'
-          ? 'screen'
-          : name === 'inspect_camera' ? 'camera' : null
+        const source = name === 'inspect_screen' && typeof args.query !== 'string' ? 'screen' : null
         let result: string
         if (source) {
           const visionResult = await this.inspectVision(source)
@@ -385,7 +407,7 @@ class OpenAILiveVoiceChat {
             type: 'message',
             role: 'user',
             content: [
-              { type: 'input_text', text: 'Inspect the authorized screen or camera frames and answer the user.' },
+              { type: 'input_text', text: 'Inspect the authorized screen frames and answer the user.' },
               ...visionFrames.map((data) => ({
                 type: 'input_image',
                 image_url: `data:image/jpeg;base64,${data}`,
@@ -481,8 +503,12 @@ export function sendOpenAILiveMicrophoneAudio(audio: Buffer): void {
   activeVoiceChat?.sendMicrophoneAudio(audio)
 }
 
+export function sendOpenAILiveProactivePrompt(prompt: string): boolean {
+  return activeVoiceChat?.sendProactivePrompt(prompt) ?? false
+}
+
 export function sendOpenAILiveVisionFrame(source: VisionSource, data: string): void {
-  if (!activeVoiceChat) throw new Error('Start Live Chat before sharing a screen or camera.')
+  if (!activeVoiceChat) throw new Error('Start Live Chat before sharing a screen.')
   activeVoiceChat.sendVisionFrame(source, data)
 }
 
