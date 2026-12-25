@@ -17,6 +17,20 @@
     "dist",
     "dist-electron"
   ],
+  "extraResources": [
+    {
+      "from": "build/jarvis-native-host",
+      "to": "jarvis-native-host"
+    },
+    {
+      "from": "webautomation-port/nanobrowser/dist",
+      "to": "jarvis-extension"
+    },
+    {
+      "from": "electron/skills",
+      "to": "skills"
+    }
+  ],
   "mac": {
     "target": [
       "dmg"

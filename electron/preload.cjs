@@ -268,3 +268,64 @@ contextBridge.exposeInMainWorld('jarvis', {
   // React se ICE candidate le kar Main Process ko bhejna (jo Mobile ko forward karega)
   sendWebRtcIce: (candidate) => ipcRenderer.invoke('webrtc:send-ice', candidate),
 })
+
+const invokeSafe = async (channel, payload, fallback) => {
+  try {
+    return await ipcRenderer.invoke(channel, payload)
+  } catch {
+    return fallback
+  }
+}
+
+const onSafe = (channel, callback) => {
+  const handler = (_event, payload) => callback(payload)
+  ipcRenderer.on(channel, handler)
+  return () => ipcRenderer.off(channel, handler)
+}
+
+contextBridge.exposeInMainWorld('api', {
+  getApiKeyStatus: () => invokeSafe('settings:status', undefined, { configured: false }),
+  getCreditOptimizationSetting: () => invokeSafe('settings:credit-optimization-status', undefined, { enabled: false }),
+  setCreditOptimizationEnabled: (enabled) => invokeSafe('settings:set-credit-optimization', enabled, { enabled }),
+  saveApiKey: (key) => invokeSafe('settings:save-key', key, { configured: Boolean(key) }),
+  testApiKey: (key) => invokeSafe('settings:test-key', key, { message: 'API key testing is not available in this build.' }),
+  getGmailStatus: () => invokeSafe('gmail:status', undefined, { connected: false, email: null }),
+  getInternetStatus: (forceConnectivityCheck) => invokeSafe('internet:status', forceConnectivityCheck, { connected: false, downloadSpeedMbps: null, uploadSpeedMbps: null, checkedAt: Date.now() }),
+  getWhatsAppStatus: () => invokeSafe('whatsapp:status', undefined, { connected: false, status: 'disconnected' }),
+  connectWhatsApp: () => invokeSafe('whatsapp:connect', undefined, { connected: false, status: 'disconnected', error: 'WhatsApp automation is not yet connected.' }),
+  showWhatsAppWindow: () => invokeSafe('whatsapp:show-window', undefined, undefined),
+  chooseWhatsAppRecipient: (promptId, optionId) => invokeSafe('whatsapp:choose-recipient', { promptId, optionId }, { recipient: '' }),
+  cancelWhatsAppRecipientChoice: (promptId) => invokeSafe('whatsapp:cancel-recipient-choice', promptId, { cancelled: true }),
+  disconnectWhatsApp: () => invokeSafe('whatsapp:disconnect', undefined, { connected: false, status: 'disconnected' }),
+  getWhatsAppMonitorState: () => invokeSafe('whatsapp-monitor:state', undefined, { enabled: false, categories: {}, notifications: [] }),
+  setWhatsAppMonitorEnabled: (enabled) => invokeSafe('whatsapp-monitor:set-enabled', enabled, { enabled, categories: {}, notifications: [] }),
+  setWhatsAppMonitorCategoryEnabled: (category, enabled) => invokeSafe('whatsapp-monitor:set-category-enabled', { category, enabled }, { enabled: false, categories: {}, notifications: [] }),
+  actOnWhatsAppNotification: (notificationId, action, editedReply) => invokeSafe('whatsapp-monitor:action', { notificationId, action, editedReply }, { enabled: false, categories: {}, notifications: [] }),
+  onWhatsAppStatus: (callback) => onSafe('whatsapp:status', callback),
+  onWhatsAppMonitorState: (callback) => onSafe('whatsapp-monitor:state', callback),
+  connectGmail: () => invokeSafe('gmail:connect', undefined, { connected: false, email: null, error: 'Gmail automation is not yet connected.' }),
+  disconnectGmail: () => invokeSafe('gmail:disconnect', undefined, { disconnected: true }),
+  getEmailMonitorState: () => invokeSafe('email-monitor:state', undefined, { enabled: false, notifications: [] }),
+  setEmailMonitorEnabled: (enabled) => invokeSafe('email-monitor:set-enabled', enabled, { enabled, notifications: [] }),
+  actOnEmailNotification: (notificationId, action, editedReply) => invokeSafe('email-monitor:action', { notificationId, action, editedReply }, { enabled: false, notifications: [] }),
+  onEmailMonitorState: (callback) => onSafe('email-monitor:state', callback),
+  onWebAgentAutoContinue: (callback) => onSafe('web-agent:auto-continued', (payload) => callback(payload.conversationId, payload.response)),
+  sendChat: (conversationId, turns, streamId, inputMode = 'text') => ipcRenderer.invoke('chat:send', { conversationId, turns, streamId, inputMode }),
+  onChatStream: (callback) => onSafe('chat:stream', callback),
+  onChatTaskProgress: (callback) => onSafe('chat:task-progress', (payload) => {
+    const { conversationId, ...progress } = payload
+    callback(conversationId, progress)
+  }),
+  continueWebAgent: (conversationId, turns, action, values, choice, streamId) => ipcRenderer.invoke('web-agent:continue', { conversationId, turns, action, values, choice, streamId }),
+  stopWebAgent: (conversationId) => invokeSafe('web-agent:stop', conversationId, { status: 'stopped' }),
+  answerWebAgentPrompt: (promptId, answer) => invokeSafe('web-agent:prompt-answer', { promptId, answer }, undefined),
+  getWebAgentStatus: () => invokeSafe('web-agent:status', undefined, 'disconnected'),
+  getWebAgentBrowserSettings: () => invokeSafe('web-agent:browsers', undefined, { preferred: 'edge', available: { edge: false, chrome: false } }),
+  setPreferredWebAgentBrowser: (browser) => invokeSafe('web-agent:set-browser', browser, { preferred: browser, available: { edge: false, chrome: false } }),
+  enableWebAgent: (browser) => invokeSafe('web-agent:enable', browser, { status: 'disconnected' }),
+  openWebAgentExtensionsPage: (browser) => invokeSafe('web-agent:open-extensions', browser, undefined),
+  onWebAgentStatus: (callback) => onSafe('web-agent:status', callback),
+  onWebAgentPrompt: (callback) => onSafe('web-agent:prompt', (payload) => callback(payload.conversationId, payload.interaction)),
+  onWebAgentPromptClosed: (callback) => onSafe('web-agent:prompt-closed', (payload) => callback(payload.conversationId, payload.promptId)),
+  onDesktopAgentEvent: (callback) => onSafe('desktop-agent:event', callback)
+})

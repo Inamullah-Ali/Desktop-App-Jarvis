@@ -19,6 +19,7 @@ const LADDERS: Record<string, string[]> = {
     DEFAULT_GEMINI_MODEL,
     'gemini-3.8-flash',
     'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
     'gemini-3.5-flash',
     'gemini-3.6-flash',
     'gemini-2.5-flash',
@@ -195,7 +196,14 @@ export async function callGemini(
       return response
     } catch (e: any) {
       const msg = sanitizeApiKeyText(e, resolvedKey)
-      if (isQuotaError(msg)) {
+      if (config?.abortSignal?.aborted) {
+        throw new Error('Gemini request was cancelled.', { cause: e })
+      }
+      if (msg.includes('400') || msg.toLowerCase().includes('invalid_argument')) {
+        console.log(`[Gemini] ${model}: invalid request — stopping model fallback`)
+        throw new Error(msg, { cause: e })
+      }
+      else if (isQuotaError(msg)) {
         cool(model, COOLDOWN_SECONDS)
         console.log(`[Gemini] ${model}: out of quota — skipping 5 min`)
       } else if (isGoneError(msg)) {

@@ -33,7 +33,6 @@ export default function TestGemini() {
   const [geminiDraft, setGeminiDraft] = useState<GeminiConfigurationDraft>(emptyGeminiDraft)
   const [openaiApiKey, setOpenaiApiKey] = useState('')
   const [openaiConfigured, setOpenaiConfigured] = useState(false)
-  const [chatProvider, setChatProvider] = useState<'gemini' | 'openai' | null>(null)
   const [reply, setReply] = useState('')
   const [loadingConfigurationId, setLoadingConfigurationId] = useState<string | null>(null)
   const [error, setError] = useState('')
@@ -56,13 +55,12 @@ export default function TestGemini() {
   const [commandPrefix, setCommandPrefix] = useState('Jarvis')
 
   const refreshApiConfigurations = async () => {
-    const [configurations, provider, hasOpenAI] = await Promise.all([
+    const [configurations, _provider, hasOpenAI] = await Promise.all([
       window.jarvis.listGeminiApiConfigurations(),
       window.jarvis.getChatProvider(),
       window.jarvis.hasOpenAIApiKey(),
     ])
     setGeminiConfigurations(configurations)
-    setChatProvider(provider)
     setOpenaiConfigured(hasOpenAI)
   }
 
@@ -104,19 +102,20 @@ export default function TestGemini() {
   }, [])
 
   const saveGeminiConfiguration = async () => {
-    if (!geminiDraft.id && !geminiDraft.apiKey.trim()) {
+    if (!geminiDraft.apiKey.trim()) {
       setError('Gemini API key khali hai')
       return
     }
     try {
+      const existing = geminiConfigurations.find((configuration) => configuration.active) ?? geminiConfigurations[0]
       const input = {
-        id: geminiDraft.id,
+        id: existing?.id ?? geminiDraft.id,
         apiKey: geminiDraft.apiKey.trim(),
-        label: geminiDraft.label,
-        accountLabel: geminiDraft.accountLabel,
-        projectLabel: geminiDraft.projectLabel,
+        label: existing?.label || geminiDraft.label.trim() || 'Gemini',
+        accountLabel: '',
+        projectLabel: '',
       }
-      if (geminiDraft.id) {
+      if (existing?.id || geminiDraft.id) {
         await window.jarvis.updateGeminiApiConfiguration(input)
       } else {
         await window.jarvis.addGeminiApiConfiguration(input)
@@ -177,41 +176,6 @@ export default function TestGemini() {
     }
   }
 
-  const activateGeminiConfiguration = async (id: string) => {
-    try {
-      await window.jarvis.activateGeminiApiConfiguration(id)
-      await refreshApiConfigurations()
-      setReply('✅ Active Gemini configuration changed. New requests will use it.')
-      setError('')
-    } catch (activationError: unknown) {
-      setError(activationError instanceof Error ? activationError.message : String(activationError))
-    }
-  }
-
-  const removeGeminiConfiguration = async (configuration: GeminiConfiguration) => {
-    if (!window.confirm(`Remove "${configuration.label}"? This cannot be undone.`)) return
-    try {
-      await window.jarvis.removeGeminiApiConfiguration(configuration.id)
-      await refreshApiConfigurations()
-      setReply(`✅ Removed Gemini configuration "${configuration.label}"`)
-      setError('')
-    } catch (removeError: unknown) {
-      setError(removeError instanceof Error ? removeError.message : String(removeError))
-    }
-  }
-
-  const editGeminiConfiguration = (configuration: GeminiConfiguration) => {
-    setGeminiDraft({
-      id: configuration.id,
-      apiKey: '',
-      label: configuration.label,
-      accountLabel: configuration.accountLabel,
-      projectLabel: configuration.projectLabel,
-    })
-    setReply('Leave the key blank to keep the current secret.')
-    setError('')
-  }
-
   // ── Save assistant config ────────────────────────────────────────────────
   const saveAssistantInfo = async () => {
     const boy = boyCharacterName.trim().slice(0, 40) || 'Jarvis'
@@ -264,151 +228,86 @@ export default function TestGemini() {
 
   // ── Styles ───────────────────────────────────────────────────────────────
   const box: React.CSSProperties = {
-    padding: 20,
-    fontFamily: 'system-ui, sans-serif',
-    maxWidth: 700,
+    width: '100%',
+    maxWidth: 760,
     margin: '0 auto',
-    color: '#e0e0e0',
+    padding: '8px 4px',
+    color: '#dce5e9',
   }
   const section: React.CSSProperties = {
-    marginBottom: 24,
-    padding: 16,
-    background: '#1e1e1e',
-    borderRadius: 8,
-    border: '1px solid #333',
+    marginBottom: 18,
+    padding: 18,
+    background: '#151b22',
+    borderRadius: 10,
+    border: '1px solid #293341',
   }
   const input: React.CSSProperties = {
     width: '100%',
-    padding: 10,
+    padding: '11px 12px',
     fontSize: 14,
-    background: '#2a2a2a',
-    color: '#fff',
-    border: '1px solid #444',
-    borderRadius: 4,
+    background: '#0d1218',
+    color: '#dce5e9',
+    border: '1px solid #334150',
+    borderRadius: 7,
     boxSizing: 'border-box',
   }
   const btn: React.CSSProperties = {
-    marginTop: 10,
-    padding: '10px 20px',
+    marginTop: 12,
+    padding: '10px 16px',
     fontSize: 14,
-    background: '#4a90d9',
-    color: '#fff',
+    background: '#82d4c0',
+    color: '#10201d',
     border: 'none',
-    borderRadius: 4,
+    borderRadius: 7,
     cursor: 'pointer',
-  }
-  const btnDisabled: React.CSSProperties = {
-    ...btn,
-    background: '#444',
-    cursor: 'not-allowed',
+    fontWeight: 700,
   }
   const label: React.CSSProperties = {
     display: 'block',
-    marginBottom: 4,
+    marginBottom: 6,
     fontSize: 13,
-    color: '#aaa',
+    color: '#98a6b3',
   }
 
   return (
     <div style={box}>
-      <h1 style={{ color: '#4a90d9' }}>Phase 1 — {assistantName}</h1>
-      <p style={{ color: '#888' }}>Mark-LV ka Gemini + OpenAI + LLM settings</p>
+      <h1 style={{ margin: '0 0 4px', color: '#dce5e9', fontSize: 28 }}>Settings</h1>
+      <p style={{ color: '#8795a5', marginTop: 0, marginBottom: 20 }}>Jarvis configuration</p>
 
-      {/* ── 1. API Configuration ───────────────────────────────────────── */}
       <div style={section}>
-        <h3>1. Gemini API Configurations</h3>
-        <p style={{ color: '#aaa', fontSize: 13 }}>
-          Keys are encrypted with operating-system secure storage. Secrets are never read back into this page.
-        </p>
-        {geminiConfigurations.map((configuration) => (
-          <div
-            key={configuration.id}
-            style={{ border: '1px solid #444', borderRadius: 6, padding: 12, marginBottom: 10 }}
-          >
-            <strong>{configuration.label}</strong>
-            {configuration.active && <span style={{ color: '#4caf50' }}> · Active</span>}
-            <div style={{ color: '#aaa', fontSize: 13, marginTop: 4 }}>
-              {configuration.accountLabel && `Account: ${configuration.accountLabel} `}
-              {configuration.projectLabel && `Project: ${configuration.projectLabel} `}
-              Status: {configuration.status.replace(/_/g, ' ')}
-            </div>
-            {configuration.lastTestedAt && (
-              <div style={{ color: '#777', fontSize: 12 }}>
-                Last tested: {new Date(configuration.lastTestedAt).toLocaleString()}
-              </div>
-            )}
-            {configuration.lastError && (
-              <div style={{ color: '#ff8a80', fontSize: 12, marginTop: 4 }}>{configuration.lastError}</div>
-            )}
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
-              <button
-                onClick={() => void testGeminiConfiguration(configuration.id)}
-                disabled={loadingConfigurationId !== null}
-                style={loadingConfigurationId !== null ? btnDisabled : btn}
-              >
-                {loadingConfigurationId === configuration.id ? 'Testing…' : 'Test'}
-              </button>
-              {!configuration.active && (
-                <button onClick={() => void activateGeminiConfiguration(configuration.id)} style={btn}>
-                  Set active
-                </button>
-              )}
-              <button onClick={() => editGeminiConfiguration(configuration)} style={btn}>Edit</button>
-              <button onClick={() => void removeGeminiConfiguration(configuration)} style={{ ...btn, background: '#8b3030' }}>
-                Remove
-              </button>
-            </div>
-          </div>
-        ))}
-        <label style={label}>{geminiDraft.id ? 'Configuration label' : 'New configuration label'}</label>
+        <h3 style={{ marginTop: 0 }}>Gemini API Key</h3>
+        <label style={label} htmlFor="gemini-settings-key">API key</label>
         <input
-          value={geminiDraft.label}
-          onChange={(e) => setGeminiDraft({ ...geminiDraft, label: e.target.value })}
-          placeholder="e.g. Personal AI Studio"
-          style={input}
-        />
-        <label style={{ ...label, marginTop: 10 }}>Account label (optional)</label>
-        <input
-          value={geminiDraft.accountLabel}
-          onChange={(e) => setGeminiDraft({ ...geminiDraft, accountLabel: e.target.value })}
-          placeholder="A label you recognize; not verified by Google"
-          style={input}
-        />
-        <label style={{ ...label, marginTop: 10 }}>Google Cloud project label (optional)</label>
-        <input
-          value={geminiDraft.projectLabel}
-          onChange={(e) => setGeminiDraft({ ...geminiDraft, projectLabel: e.target.value })}
-          placeholder="A label you recognize; not verified by Google"
-          style={input}
-        />
-        <label style={{ ...label, marginTop: 10 }}>Gemini API key</label>
-        <input
+          id="gemini-settings-key"
           type="password"
           autoComplete="new-password"
           value={geminiDraft.apiKey}
           onChange={(e) => setGeminiDraft({ ...geminiDraft, apiKey: e.target.value })}
-          placeholder={geminiDraft.id ? 'Leave blank to keep existing key' : 'Paste Gemini API key'}
+          placeholder="Paste Gemini API key"
           style={input}
         />
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
           <button onClick={() => void saveGeminiConfiguration()} style={btn}>
-            {geminiDraft.id ? 'Update configuration' : 'Add configuration'}
+            Save
           </button>
-          {geminiDraft.id && (
-            <button onClick={() => setGeminiDraft(emptyGeminiDraft)} style={{ ...btn, background: '#444' }}>
-              Cancel edit
-            </button>
-          )}
+          <button
+            onClick={() => {
+              const active = geminiConfigurations.find((configuration) => configuration.active) ?? geminiConfigurations[0]
+              if (active) void testGeminiConfiguration(active.id)
+            }}
+            disabled={loadingConfigurationId !== null}
+            style={{ ...btn, background: '#24313d', color: '#dce5e9' }}
+          >
+            {loadingConfigurationId ? 'Testing…' : 'Test'}
+          </button>
         </div>
-        <p style={{ color: '#888', fontSize: 12 }}>
-          Testing makes one small Gemini generation request to verify access and current availability. It does not show
-          remaining quota. Jarvis never rotates configurations automatically to bypass limits.
-        </p>
       </div>
 
       <div style={section}>
-        <h3>2. OpenAI API Key</h3>
+        <h3 style={{ marginTop: 0 }}>OpenAI API Key</h3>
+        <label style={label} htmlFor="openai-settings-key">API key</label>
         <input
+          id="openai-settings-key"
           type="password"
           autoComplete="new-password"
           value={openaiApiKey}
@@ -417,46 +316,33 @@ export default function TestGemini() {
           style={input}
         />
         <button onClick={saveOpenAIKey} style={btn}>
-          Save OpenAI Key
+          Save
         </button>
-        <p style={{ color: openaiConfigured ? '#4caf50' : '#f44336', marginTop: 8 }}>
+        <p style={{ color: openaiConfigured ? '#82d4c0' : '#8795a5', marginTop: 8 }}>
           {openaiConfigured ? '✅ OpenAI configured' : '❌ OpenAI not configured'}
-        </p>
-        <p style={{ color: '#888', fontSize: 13 }}>
-          {chatProvider && ` Active provider: ${chatProvider === 'gemini' ? 'Gemini' : 'OpenAI'}.`}
-          {' '}Saving an OpenAI key keeps your Gemini configurations.
         </p>
       </div>
 
-      {/* ── 3. Assistant Info ───────────────────────────────────────────── */}
       <div style={section}>
-        <h3>3. Assistant Info</h3>
-        <label style={label}>Assistant Name</label>
-        <input
-          value={assistantName}
-          onChange={(e) => setAssistantName(e.target.value)}
-          style={input}
-        />
-        <label style={{ ...label, marginTop: 10 }}>
-          Aapka Naam (User Name)
-        </label>
-        <input
-          value={userName}
-          onChange={(e) => setUserName(e.target.value)}
-          style={input}
-        />
-        <label style={{ ...label, marginTop: 10 }}>Boy Character Name</label>
+        <h3 style={{ marginTop: 0 }}>Assistant Info</h3>
+        <label style={label}>Boy Assistant Name</label>
         <input
           value={boyCharacterName}
           maxLength={40}
           onChange={(e) => setBoyCharacterName(e.target.value.replace(/[\r\n]/g, '').slice(0, 40))}
           style={input}
         />
-        <label style={{ ...label, marginTop: 10 }}>Girl Character Name</label>
+        <label style={{ ...label, marginTop: 10 }}>Girl Assistant Name</label>
         <input
           value={girlCharacterName}
           maxLength={40}
           onChange={(e) => setGirlCharacterName(e.target.value.replace(/[\r\n]/g, '').slice(0, 40))}
+          style={input}
+        />
+        <label style={{ ...label, marginTop: 10 }}>Mera Naam</label>
+        <input
+          value={userName}
+          onChange={(e) => setUserName(e.target.value)}
           style={input}
         />
         <button onClick={saveAssistantInfo} style={btn}>

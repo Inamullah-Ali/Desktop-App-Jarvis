@@ -23,6 +23,37 @@ import {
   getUserName,
   sanitizeApiKeyText,
 } from './configManager'
+
+type BrowserToolExecutor = (
+  toolName: string,
+  args: Record<string, unknown>,
+) => Promise<string>
+
+let browserToolExecutor: BrowserToolExecutor | null = null
+
+export function setBrowserToolExecutor(executor: BrowserToolExecutor | null): void {
+  browserToolExecutor = executor
+}
+
+const BROWSER_TOOL_NAMES = new Set([
+  'browser_navigate',
+  'browser_snapshot',
+  'browser_find',
+  'browser_read',
+  'browser_click',
+  'browser_set',
+  'browser_fill_form',
+  'browser_type',
+  'browser_press',
+  'browser_hover',
+  'browser_scroll',
+  'browser_wait',
+  'browser_handle_dialog',
+  'browser_tabs',
+  'browser_context',
+  'browser_ask_user',
+  'select_dropdown',
+])
 import { createHash } from 'node:crypto'
 import { collection, doc, setDoc, getDocs, query, where, writeBatch } from 'firebase/firestore'
 import { db } from './firebase'
@@ -311,6 +342,17 @@ export async function executeToolWithProgress(
   userMessage: string,
   onDesktopTaskProgress?: (progress: DesktopTaskProgress) => void | Promise<void>,
 ): Promise<string> {
+  if (BROWSER_TOOL_NAMES.has(toolName)) {
+    if (!browserToolExecutor) throw new Error('Jarvis Web Agent is not connected.')
+    await onDesktopTaskProgress?.({
+      status: 'running',
+      toolName,
+      message: `Browser action: ${toolName}`,
+    })
+    const result = await browserToolExecutor(toolName, args)
+    await onDesktopTaskProgress?.({ status: 'step', toolName, message: result })
+    return result
+  }
   if (!isDesktopAction(toolName, args)) return executeTool(toolName, args, userMessage)
 
   await onDesktopTaskProgress?.({

@@ -56,12 +56,9 @@ import { consumeRamCleanupApproval } from '../core/systemAwareness'
 import {
   EXPORT_DARAZ_ORDERS_TOOL,
   exportDarazOrdersToExcel,
-  OPEN_DARAZ_IN_CHROME_TOOL,
-  openDarazInChrome,
   EXPORT_VISIBLE_WEB_DATA_TOOL,
   exportVisibleWebDataToExcel,
 } from './webAutomation'
-import { CHROMUX_AUTOMATION_TOOL, chromuxAutomation } from './chromux'
 
 type ToolContext = {
   userMessage: string
@@ -99,8 +96,7 @@ export const ALL_TOOLS = [
   IMAGE_SEARCH_TOOL, YOUTUBE_SEARCH_TOOL, DOWNLOAD_MEDIA_TOOL, DOWNLOAD_FILE_TOOL, WEB_SEARCH_TOOL,
   SET_REMINDER_TOOL, SNOOZE_REMINDER_TOOL, LIST_REMINDERS_TOOL, CANCEL_REMINDER_TOOL,
   SYSTEM_MONITOR_TOOL, SEARCH_FILES_TOOL, UNDO_TOOL, SHOPPING_SEARCH_TOOL,
-  OPEN_DARAZ_IN_CHROME_TOOL, EXPORT_DARAZ_ORDERS_TOOL, EXPORT_VISIBLE_WEB_DATA_TOOL,
-  CHROMUX_AUTOMATION_TOOL,
+  EXPORT_DARAZ_ORDERS_TOOL, EXPORT_VISIBLE_WEB_DATA_TOOL,
   WHATSAPP_APP_TOOL, INSTALL_SOFTWARE_TOOL, ENSURE_USB_WRITABLE_TOOL, COPY_TO_USB_AUTO_TOOL,
   FIX_REMOVABLE_DRIVE_POLICY_TOOL,
   EXECUTE_TERMINAL_COMMAND_TOOL,
@@ -114,7 +110,58 @@ export const GEMINI_LIVE_TOOLS = [
   ...ALL_TOOLS,
 ]
 
-export const TEXT_CHAT_TOOLS = [...ALL_TOOLS, DEEP_RESEARCH_TOOL]
+export const BROWSER_AGENT_TOOLS = [
+  {
+    name: 'browser_navigate',
+    description: 'Open an HTTP or HTTPS URL in a new browser tab through the Jarvis browser extension.',
+    parameters: { type: 'OBJECT', properties: { url: { type: 'STRING' } }, required: ['url'] },
+  },
+  {
+    name: 'browser_snapshot',
+    description: 'Read the current browser page and return fresh actionable element refs.',
+    parameters: { type: 'OBJECT', properties: { mode: { type: 'STRING' }, window: { type: 'STRING' } } },
+  },
+  { name: 'browser_find', description: 'Find elements in the browser snapshot.', parameters: { type: 'OBJECT', properties: { role: { type: 'STRING' }, name: { type: 'STRING' } } } },
+  { name: 'browser_read', description: 'Read browser page content or a selected element.', parameters: { type: 'OBJECT', properties: { ref: { type: 'STRING' } } } },
+  { name: 'browser_click', description: 'Click an element in the browser extension.', parameters: { type: 'OBJECT', properties: { ref: { type: 'STRING' }, role: { type: 'STRING' }, name: { type: 'STRING' } } } },
+  { name: 'browser_set', description: 'Set a browser element value.', parameters: { type: 'OBJECT', properties: { ref: { type: 'STRING' }, value: { type: 'STRING' } } } },
+  {
+    name: 'browser_fill_form',
+    description: 'Fill a browser form.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        fields: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              ref: { type: 'STRING' },
+              value: { type: 'STRING' },
+            },
+          },
+        },
+      },
+      required: ['fields'],
+    },
+  },
+  { name: 'browser_type', description: 'Type text into a browser element.', parameters: { type: 'OBJECT', properties: { ref: { type: 'STRING' }, text: { type: 'STRING' } } } },
+  { name: 'browser_press', description: 'Press keys in the browser.', parameters: { type: 'OBJECT', properties: { ref: { type: 'STRING' }, keys: { type: 'STRING' } } } },
+  { name: 'browser_hover', description: 'Hover a browser element.', parameters: { type: 'OBJECT', properties: { ref: { type: 'STRING' }, role: { type: 'STRING' }, name: { type: 'STRING' } } } },
+  { name: 'browser_scroll', description: 'Scroll the browser page.', parameters: { type: 'OBJECT', properties: { direction: { type: 'STRING' }, amount: { type: 'NUMBER' } } } },
+  { name: 'browser_wait', description: 'Wait for browser page state.', parameters: { type: 'OBJECT', properties: { ms: { type: 'NUMBER' }, text: { type: 'STRING' } } } },
+  { name: 'browser_handle_dialog', description: 'Handle a browser dialog.', parameters: { type: 'OBJECT', properties: { accept: { type: 'BOOLEAN' }, promptText: { type: 'STRING' } } } },
+  { name: 'browser_tabs', description: 'List, open, switch, or close browser tabs.', parameters: { type: 'OBJECT', properties: { action: { type: 'STRING' }, url: { type: 'STRING' }, tabId: { type: 'STRING' } } } },
+  { name: 'browser_context', description: 'Read current browser context.', parameters: { type: 'OBJECT', properties: { fast: { type: 'BOOLEAN' } } } },
+  { name: 'browser_ask_user', description: 'Ask the user for non-secret browser clarification.', parameters: { type: 'OBJECT', properties: { prompt: { type: 'STRING' } } } },
+  { name: 'select_dropdown', description: 'Select a native dropdown option.', parameters: { type: 'OBJECT', properties: { ref: { type: 'STRING' }, name: { type: 'STRING' } } } },
+] as const
+
+export const TEXT_CHAT_TOOLS = [
+  ...ALL_TOOLS.filter((tool) => tool.name !== 'google_search' && tool.name !== 'youtube_search'),
+  ...BROWSER_AGENT_TOOLS,
+  DEEP_RESEARCH_TOOL,
+]
 
 export const TOOL_HANDLERS: Record<string, ToolHandler> = {
   get_time: () => getTime(),
@@ -153,9 +200,7 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
   list_reminders: () => listReminders(),
   cancel_reminder: (args) => cancelReminder(args),
   shopping_search: (args) => shoppingSearch(args),
-  open_daraz_in_chrome: () => openDarazInChrome(),
   export_daraz_orders_to_excel: (args) => exportDarazOrdersToExcel(args),
-  chromux_automation: (args) => chromuxAutomation(args),
   export_visible_web_data_to_excel: (args) => exportVisibleWebDataToExcel(args),
   send_whatsapp_app_message: (args) => executeWhatsAppAppTool(args),
   install_software: (args) => installSoftware(args),

@@ -12,16 +12,18 @@ import {
   Menu,
   Tray,
   nativeImage,
+  safeStorage,
   type WebContents,
 } from 'electron'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
+import { readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
-import { chatSession, executeToolWithProgress, type DesktopTaskProgress } from './core/chatSession'
+import { chatSession, executeToolWithProgress, setBrowserToolExecutor, type DesktopTaskProgress } from './core/chatSession'
 import { geminiAudioToTextStream } from './core/geminiAudio'
 import {
   sendGeminiLiveMicrophoneAudio,
@@ -75,6 +77,31 @@ import {
 } from './core/pushNotifications'
 import dotenv from 'dotenv'
 dotenv.config({ path: path.resolve(process.cwd(), '.env') })
+process.env['JARVICE_EMBEDDED_WEBPORT'] = '1'
+const webPortModulePromise = import('./web-port/index')
+import { NativeHostBridge } from './web-port/nativeHost'
+import type {
+  SavedLoginSummary,
+  SaveLoginCredentialInput,
+} from '../src/shared/webAgent'
+import { checkInternetStatus } from './web-port/networkStatus'
+import { WhatsAppClientManager } from './web-port/whatsappClient'
+import { WhatsAppMonitor } from './web-port/whatsappMonitor'
+import { EmailMonitor } from './web-port/emailMonitor'
+import {
+  connectGmail,
+  disconnectGmail,
+  getGmailStatus,
+  getLocalAccountId
+} from './web-port/gmailAuth'
+import {
+  gmailCreateDraft,
+  gmailListUnread,
+  gmailMarkRead,
+  gmailReadMessage,
+  gmailSendReply,
+  gmailUpdateDraft
+} from './web-port/gmailTools'
 
 // ── Core modules ──────────────────────────────────────────────────────────
 import { geminiText, geminiJson, testGeminiApiKey, resetGeminiModelCooldowns, FAST } from './core/gemini'
@@ -779,6 +806,74 @@ process.env.VITE_PUBLIC = VITE_DEV_SERVER_URL
   : RENDERER_DIST
 
 let win: BrowserWindow | null
+let nativeHost: NativeHostBridge | null = null
+let whatsappClient: WhatsAppClientManager | null = null
+let creditOptimizationEnabled = false
+const LOGIN_CREDENTIALS_FILE = 'saved-logins.bin'
+type StoredLoginCredential = SavedLoginSummary & { password: string }
+
+function loginCredentialsPath(): string {
+  return path.join(app.getPath('userData'), LOGIN_CREDENTIALS_FILE)
+}
+
+function isStoredLoginCredential(value: unknown): value is StoredLoginCredential {
+  return !!value &&
+    typeof value === 'object' &&
+    'id' in value && typeof value.id === 'string' && /^[a-f0-9-]{36}$/i.test(value.id) &&
+    'platform' in value && typeof value.platform === 'string' && value.platform.length > 0 &&
+    'account' in value && typeof value.account === 'string' && value.account.length > 0 &&
+    'password' in value && typeof value.password === 'string' && value.password.length > 0
+}
+
+async function loadLoginCredentials(): Promise<StoredLoginCredential[]> {
+  let encrypted: Buffer
+  try {
+    encrypted = await readFile(loginCredentialsPath())
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && (error as { code?: string }).code === 'ENOENT') return []
+    throw error
+  }
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('Secure login storage is unavailable.')
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(safeStorage.decryptString(encrypted))
+  } catch {
+    throw new Error('Saved login data could not be decrypted or parsed.')
+  }
+  if (!Array.isArray(parsed) || !parsed.every(isStoredLoginCredential)) {
+    throw new Error('Saved login data has an invalid format.')
+  }
+  return parsed
+}
+
+async function storeLoginCredentials(credentials: StoredLoginCredential[]): Promise<void> {
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('Secure login storage is unavailable.')
+  await writeFile(loginCredentialsPath(), safeStorage.encryptString(JSON.stringify(credentials)))
+}
+
+function loginSummary(credential: StoredLoginCredential): SavedLoginSummary {
+  return { id: credential.id, platform: credential.platform, account: credential.account }
+}
+
+function parseSaveLoginInput(value: unknown): SaveLoginCredentialInput {
+  if (!value || typeof value !== 'object') throw new Error('Enter saved login details.')
+  const input = value as Record<string, unknown>
+  const id = input.id
+  const platform = typeof input.platform === 'string' ? input.platform.trim() : ''
+  const account = typeof input.account === 'string' ? input.account.trim() : ''
+  const password = typeof input.password === 'string' ? input.password : ''
+  if (id !== undefined && (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id))) {
+    throw new Error('The saved login identifier is invalid.')
+  }
+  if (!platform || platform.length > 120 || !account || account.length > 254) {
+    throw new Error('Enter a valid platform and account.')
+  }
+  if (password.length > 2000) throw new Error('The password is too long.')
+  return { id: id as string | undefined, platform, account, password }
+}
+let whatsappClientAccountId: string | null = null
+let whatsappMonitor: WhatsAppMonitor | null = null
+let emailMonitor: EmailMonitor | null = null
 let tray: Tray | null = null
 const isStartup = process.argv.includes('--startup')
 
@@ -1157,7 +1252,271 @@ try {
   }))
 }
 
+function ensureWhatsAppIntegration(): { client: WhatsAppClientManager; monitor: WhatsAppMonitor } {
+  const accountId = activeDesktopUserId || 'local'
+  if (whatsappClient && whatsappClientAccountId !== accountId) {
+    void whatsappClient.shutdown()
+    whatsappClient = null
+    whatsappMonitor = null
+  }
+  if (!whatsappClient) {
+    whatsappClient = new WhatsAppClientManager(() => win, {
+      onConnectionState: (state) => {
+        win?.webContents.send('whatsapp:status', state)
+        if (whatsappMonitor) void whatsappMonitor.setConnected(state.status === 'connected')
+      },
+      onMessage: (message) => {
+        if (whatsappMonitor) void whatsappMonitor.handleMessage(message)
+      },
+      onOutgoingMessage: (message) => {
+        if (whatsappMonitor) void whatsappMonitor.handleMessage(message)
+      },
+      onUnreadCount: (chat) => {
+        void chat
+      }
+    }, accountId)
+    whatsappClientAccountId = accountId
+  }
+  if (!whatsappMonitor) {
+    whatsappMonitor = new WhatsAppMonitor({
+      getUserId: async () => activeDesktopUserId || getLocalAccountId(),
+      getClient: () => whatsappClient,
+      isConnected: () => whatsappClient?.getState().status === 'connected',
+      analyze: async (message) => ({
+        isImportant: /urgent|important|invoice|question/i.test(message.message),
+        needsReply: /please|could|help|question|\?/i.test(message.message),
+        isSpam: false,
+        draftReply: `Thanks for your message. I’ll review: ${message.message.slice(0, 160)}`
+      }),
+      onState: (state) => win?.webContents.send('whatsapp-monitor:state', state)
+    })
+    void whatsappMonitor.start()
+  }
+  return { client: whatsappClient, monitor: whatsappMonitor }
+}
+
+async function ensureEmailMonitor(): Promise<EmailMonitor> {
+  if (emailMonitor) return emailMonitor
+  emailMonitor = new EmailMonitor({
+    getUserId: async () => activeDesktopUserId || getLocalAccountId(),
+    getConnectedEmail: async (userId) => {
+      const status = await getGmailStatus(userId)
+      return status.connected ? status.email : null
+    },
+    listUnread: gmailListUnread,
+    readMessage: gmailReadMessage,
+    markRead: gmailMarkRead,
+    createDraft: gmailCreateDraft,
+    updateDraft: gmailUpdateDraft,
+    sendDraft: (userId, draftId) => gmailSendReply(userId, draftId),
+    analyze: async (email) => ({
+      isImportant: /urgent|important|verification|otp|invoice/i.test(`${email.subject} ${email.body}`),
+      needsReply: /reply|question|please|could you|urgent/i.test(`${email.subject} ${email.body}`),
+      draftReply: 'Thank you for your email. I have received it and will review it shortly.'
+    }),
+    extractOtp: (content) => content.match(/\b\d{4,8}\b/)?.[0] ?? null,
+    autoFillOtp: async () => false,
+    onState: (state) => win?.webContents.send('email-monitor:state', state)
+  })
+  await emailMonitor.start()
+  return emailMonitor
+}
+
+let webVoiceSessionActive = false
+
+function toWebVoiceEvent(event: VoiceChatEvent): Record<string, unknown> | null {
+  if (event.type === 'status') {
+    const status =
+      event.status === 'idle'
+        ? 'disconnected'
+        : event.status === 'fallback'
+          ? 'reconnecting'
+          : event.status === 'connecting'
+            ? 'connecting'
+            : 'connected'
+    return { type: 'status', status }
+  }
+  if (event.type === 'transcription') {
+    return { type: 'transcript', role: event.role, text: event.text, finished: true }
+  }
+  if (event.type === 'audio') {
+    return {
+      type: 'audio',
+      data: event.data,
+      mimeType: `audio/pcm;rate=${event.sampleRate}`
+    }
+  }
+  if (event.type === 'interrupt') return { type: 'interrupted' }
+  if (event.type === 'error') return event
+  return null
+}
+
+async function startLiveVoiceChat(
+  sender: WebContents,
+  eventChannel: 'chat:voice-event' | 'voice:event'
+): Promise<void> {
+  const desktopTaskLifecycle = createDesktopTaskLifecycle(sender)
+  try {
+    await chatSession.waitForAccountRestore()
+    if (!chatSession.hasActiveAccount()) throw new Error('Log in before starting Live Chat.')
+    const emit = (voiceEvent: VoiceChatEvent) => {
+      if (sender.isDestroyed()) return
+      if (
+        eventChannel === 'voice:event' &&
+        voiceEvent.type === 'status' &&
+        voiceEvent.status === 'idle'
+      ) {
+        webVoiceSessionActive = false
+      }
+      const event =
+        eventChannel === 'voice:event' ? toWebVoiceEvent(voiceEvent) : voiceEvent
+      if (event) sender.send(eventChannel, event)
+    }
+    const executeLiveTool = (toolName: string, args: Record<string, unknown>, userMessage: string) =>
+      executeToolWithProgress(
+        toolName,
+        args,
+        userMessage,
+        desktopTaskLifecycle.reportProgress,
+      )
+    const provider = getChatProvider()
+    if (provider === 'openai') {
+      const key = getOpenAIKey()
+      if (!key) throw new Error('No OpenAI API key configured.')
+      await startOpenAILiveVoiceChat(key, emit, executeLiveTool, desktopTaskLifecycle.finish)
+    } else if (provider === 'gemini') {
+      await startGeminiLiveVoiceChat(
+        emit,
+        executeLiveTool,
+        desktopTaskLifecycle.finish,
+        getLiveCharacterNames(),
+      )
+    } else {
+      throw new Error('Save a Gemini or OpenAI API key before starting Live Chat.')
+    }
+    if (eventChannel === 'voice:event') webVoiceSessionActive = true
+  } catch (error) {
+    if (eventChannel === 'voice:event') webVoiceSessionActive = false
+    await desktopTaskLifecycle.finish()
+    throw error
+  }
+}
+
 function registerIpcHandlers() {
+  ipcMain.handle('credentials:list', async () => (await loadLoginCredentials()).map(loginSummary))
+  ipcMain.handle('credentials:save', async (_event, value: unknown) => {
+    const input = parseSaveLoginInput(value)
+    const credentials = await loadLoginCredentials()
+    if (input.id) {
+      const index = credentials.findIndex((credential) => credential.id === input.id)
+      if (index < 0) throw new Error('This saved login no longer exists.')
+      credentials[index] = {
+        ...credentials[index],
+        platform: input.platform,
+        account: input.account,
+        password: input.password || credentials[index].password,
+      }
+      await storeLoginCredentials(credentials)
+      return loginSummary(credentials[index])
+    }
+    if (!input.password) throw new Error('Enter a password for this login.')
+    const credential: StoredLoginCredential = {
+      id: randomUUID(),
+      platform: input.platform,
+      account: input.account,
+      password: input.password,
+    }
+    credentials.push(credential)
+    await storeLoginCredentials(credentials)
+    return loginSummary(credential)
+  })
+  ipcMain.handle('credentials:delete', async (_event, id: unknown) => {
+    if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)) throw new Error('The saved login identifier is invalid.')
+    const credentials = await loadLoginCredentials()
+    const remaining = credentials.filter((credential) => credential.id !== id)
+    if (remaining.length === credentials.length) throw new Error('This saved login no longer exists.')
+    await storeLoginCredentials(remaining)
+    return { deleted: true as const }
+  })
+  ipcMain.handle('internet:status', (_event, forceConnectivityCheck: unknown) =>
+    checkInternetStatus(typeof forceConnectivityCheck === 'boolean' ? forceConnectivityCheck : false))
+  ipcMain.handle('settings:status', () => ({ configured: isConfigured() }))
+  ipcMain.handle('settings:credit-optimization-status', () => ({ enabled: creditOptimizationEnabled }))
+  ipcMain.handle('settings:set-credit-optimization', (_event, enabled: unknown) => {
+    if (typeof enabled !== 'boolean') throw new Error('Credit optimization setting must be boolean.')
+    creditOptimizationEnabled = enabled
+    return { enabled: creditOptimizationEnabled }
+  })
+  ipcMain.handle('settings:save-key', (_event, key: unknown) => {
+    if (typeof key !== 'string' || !key.trim()) throw new Error('A Gemini API key is required.')
+    saveApiKeys(key.trim())
+    resetGeminiModelCooldowns()
+    return { configured: true }
+  })
+  ipcMain.handle('settings:test-key', () => ({ message: 'Use Jarvice Settings to test Gemini API configurations.' }))
+  ipcMain.handle('gmail:status', async () => getGmailStatus(activeDesktopUserId || await getLocalAccountId()))
+  ipcMain.handle('gmail:connect', async () => connectGmail(activeDesktopUserId || await getLocalAccountId()))
+  ipcMain.handle('gmail:disconnect', async () => disconnectGmail(activeDesktopUserId || await getLocalAccountId()))
+  ipcMain.handle('email-monitor:state', async () => (await ensureEmailMonitor()).getState())
+  ipcMain.handle('email-monitor:set-enabled', async (_event, enabled: unknown) =>
+    typeof enabled === 'boolean'
+      ? (await ensureEmailMonitor()).setEnabled(enabled)
+      : Promise.reject(new Error('Choose whether email monitoring is enabled.')))
+  ipcMain.handle('email-monitor:action', async (_event, input: { notificationId: string; action: 'send' | 'ignore'; editedReply?: string }) =>
+    (await ensureEmailMonitor()).handleAction(input.notificationId, input.action, input.editedReply))
+  ipcMain.handle('whatsapp:status', () => ensureWhatsAppIntegration().client.getState())
+  ipcMain.handle('whatsapp:connect', async () => ensureWhatsAppIntegration().client.connect())
+  ipcMain.handle('whatsapp:show-window', async () => ensureWhatsAppIntegration().client.showWindow())
+  ipcMain.handle('whatsapp:choose-recipient', async () => {
+    throw new Error('WhatsApp recipient prompts are not available in this Jarvice integration.')
+  })
+  ipcMain.handle('whatsapp:cancel-recipient-choice', async () => ({ cancelled: true }))
+  ipcMain.handle('whatsapp:disconnect', async () => ensureWhatsAppIntegration().client.disconnect())
+  ipcMain.handle('whatsapp-monitor:state', async () => (await ensureWhatsAppIntegration().monitor.getState()))
+  ipcMain.handle('whatsapp-monitor:set-enabled', async (_event, enabled: unknown) =>
+    typeof enabled === 'boolean'
+      ? ensureWhatsAppIntegration().monitor.setEnabled(enabled)
+      : Promise.reject(new Error('Choose whether WhatsApp monitoring is enabled.')))
+  ipcMain.handle('whatsapp-monitor:set-category-enabled', async (_event, input: { category: 'groups' | 'channels'; enabled: boolean }) =>
+    ensureWhatsAppIntegration().monitor.setCategoryEnabled(input.category, input.enabled))
+  ipcMain.handle('whatsapp-monitor:action', async (_event, input: { notificationId: string; action: 'analyze' | 'confirm' | 'send' | 'ignore'; editedReply?: string }) =>
+    ensureWhatsAppIntegration().monitor.handleAction(input.notificationId, input.action, input.editedReply))
+  ipcMain.handle('web-agent:status', () => nativeHost?.status ?? 'disconnected')
+  ipcMain.handle('web-agent:browsers', () =>
+    nativeHost?.getBrowserSettings() ?? {
+      available: { edge: false, chrome: false },
+      preferred: 'edge'
+    })
+  ipcMain.handle('web-agent:set-browser', async (_event, browser: unknown) => {
+    if (browser !== 'edge' && browser !== 'chrome') throw new Error('Choose Microsoft Edge or Google Chrome.')
+    if (!nativeHost) throw new Error('The Jarvis Web Agent native host is not ready.')
+    return nativeHost.switchBrowser(browser)
+  })
+  ipcMain.handle('web-agent:enable', async (_event, browser: unknown) => {
+    if (browser !== 'edge' && browser !== 'chrome') throw new Error('Choose Microsoft Edge or Google Chrome.')
+    if (!nativeHost) throw new Error('The Jarvis Web Agent native host is not ready.')
+    return { status: await nativeHost.enable(browser) }
+  })
+  ipcMain.handle('web-agent:open-extensions', async (_event, browser: unknown) => {
+    if (browser !== 'edge' && browser !== 'chrome') throw new Error('Choose Microsoft Edge or Google Chrome.')
+    if (!nativeHost) throw new Error('The Jarvis Web Agent native host is not ready.')
+    await nativeHost.openExtensionsPage(browser)
+  })
+  ipcMain.handle('web-agent:continue', async (event, input: unknown) => {
+    if (event.sender !== win?.webContents) throw new Error('Unauthorized browser continuation request.')
+    return (await webPortModulePromise).handleWebAgentContinue(input)
+  })
+  ipcMain.handle('web-agent:stop', (_event, conversationId: unknown) => {
+    if (typeof conversationId !== 'string') throw new Error('Invalid browser conversation identifier.')
+    return webPortModulePromise.then((webPort) => webPort.handleWebAgentStop(conversationId))
+  })
+  ipcMain.handle('web-agent:prompt-answer', async (_event, input: unknown) => {
+    if (!nativeHost) throw new Error('The Jarvis Web Agent native host is not ready.')
+    if (!input || typeof input !== 'object') throw new Error('Invalid browser prompt answer.')
+    const request = input as Record<string, unknown>
+    if (typeof request.promptId !== 'string') throw new Error('Invalid browser prompt identifier.')
+    await nativeHost.answerPrompt(request.promptId, request.answer)
+  })
   ipcMain.handle('toggle-ai-terminal', (event, visible: unknown) => {
     if (event.sender !== win?.webContents || typeof visible !== 'boolean') {
       throw new Error('Unauthorized AI terminal toggle request.')
@@ -1370,17 +1729,98 @@ function registerIpcHandlers() {
     return true
   })
 
-  ipcMain.handle('chat:send', async (event, message: string) => {
+  ipcMain.handle('chat:send', async (event, payload: string | {
+    conversationId?: string
+    turns?: { role: 'user' | 'model'; text: string }[]
+    streamId?: string
+  }) => {
+    const message = typeof payload === 'string'
+      ? payload
+      : payload.turns?.filter((turn) => turn.role === 'user').slice(-1)[0]?.text ?? ''
+    const conversationId = typeof payload === 'string' ? '' : payload.conversationId ?? ''
+    const requestId = typeof payload === 'string' ? '' : payload.streamId ?? ''
     const ramCleanupApproved = approveRamCleanupForReply(message)
+    setBrowserToolExecutor(null)
     try {
-      return await withDesktopTaskLifecycle(event.sender, (reportProgress) =>
-        chatSession.send(
-          message,
-          (ackText) => emitChatAcknowledgment(event.sender, ackText, false),
-          undefined,
+      const isLikelyWebTask =
+        /https?:\/\//i.test(message) ||
+        /\b(?:browser|chrome|edge|website|webpage|web\s+page|internet|online|daraz|youtube|amazon|google|facebook|instagram|linkedin|ebay|etsy|reddit|tiktok|walmart|zillow)\b/i.test(message)
+      if (isLikelyWebTask) {
+        if (!nativeHost) throw new Error('The Jarvis Web Agent native host is not ready.')
+        if (nativeHost.isEnabled()) await nativeHost.connectIfEnabled()
+        if (nativeHost.status !== 'connected' && nativeHost.status !== 'working') {
+          throw new Error('Enable the Jarvis Web Agent for Chrome or Edge in Settings, then try again.')
+        }
+        const webRequest =
+          typeof payload === 'string'
+            ? { conversationId: randomUUID(), turns: [{ role: 'user' as const, text: payload }] }
+            : {
+                conversationId: payload.conversationId ?? randomUUID(),
+                turns: payload.turns?.length
+                  ? payload.turns
+                  : [{ role: 'user' as const, text: message }]
+              }
+        return (await webPortModulePromise).handleWebChatSend(webRequest)
+      }
+      const chatMessage = message
+      if (
+        nativeHost &&
+        (nativeHost.isEnabled() ||
+          nativeHost.status === 'connected' ||
+          nativeHost.status === 'working')
+      ) {
+        if (nativeHost.isEnabled()) await nativeHost.connectIfEnabled()
+        if (nativeHost.status !== 'connected' && nativeHost.status !== 'working') {
+          throw new Error('Jarvis Web Agent is not connected. Open/enable the browser extension and try again.')
+        }
+        const conversationIdForBrowser =
+          conversationId && /^[a-f0-9-]{36}$/i.test(conversationId)
+            ? conversationId
+            : randomUUID()
+        setBrowserToolExecutor(async (toolName, args) => {
+          if (!nativeHost) throw new Error('Jarvis Web Agent is not ready.')
+          const actionMap: Record<string, string> = {
+            browser_navigate: 'tabs',
+            browser_snapshot: 'snapshot',
+            browser_find: 'find',
+            browser_read: 'read',
+            browser_click: 'click',
+            browser_set: 'set',
+            browser_fill_form: 'fill_form',
+            browser_type: 'type',
+            browser_press: 'press',
+            browser_hover: 'hover',
+            browser_scroll: 'scroll',
+            browser_wait: 'wait',
+            browser_handle_dialog: 'handle_dialog',
+            browser_tabs: 'tabs',
+            browser_context: 'browser-context',
+            browser_ask_user: 'ask_user',
+            select_dropdown: 'select-dropdown',
+          }
+          const action = actionMap[toolName]
+          if (!action) throw new Error(`Unsupported browser tool: ${toolName}`)
+          const actionArgs =
+            toolName === 'browser_navigate'
+              ? { action: 'open', url: args.url }
+              : args
+          const result = await nativeHost.executeBrowserAction(conversationIdForBrowser, action, actionArgs)
+          return typeof result === 'string' ? result : JSON.stringify(result)
+        })
+      } else {
+        setBrowserToolExecutor(null)
+      }
+      const response = await withDesktopTaskLifecycle(event.sender, (reportProgress) =>
+        chatSession.sendStream(
+          chatMessage,
+          (chunk, done) => {
+            if (chunk) event.sender.send('chat:stream', { conversationId, requestId, text: chunk, done })
+          },
           reportProgress,
         ))
+      return typeof response === 'string' ? { text: response } : response
     } finally {
+      setBrowserToolExecutor(null)
       if (ramCleanupApproved) clearRamCleanupConfirmation()
     }
   })
@@ -1419,33 +1859,10 @@ function registerIpcHandlers() {
   })
 
   ipcMain.handle('chat:send-voice', async (event) => {
-    const desktopTaskLifecycle = createDesktopTaskLifecycle(event.sender)
     try {
-      await chatSession.waitForAccountRestore()
-      if (!chatSession.hasActiveAccount()) throw new Error('Log in before starting Live Chat.')
-      const emit = (voiceEvent: VoiceChatEvent) => {
-        if (!event.sender.isDestroyed()) event.sender.send('chat:voice-event', voiceEvent)
-      }
-      const executeLiveTool = (toolName: string, args: Record<string, unknown>, userMessage: string) =>
-        executeToolWithProgress(
-          toolName,
-          args,
-          userMessage,
-          desktopTaskLifecycle.reportProgress,
-        )
-      const provider = getChatProvider()
-      if (provider === 'openai') {
-        const key = getOpenAIKey()
-        if (!key) throw new Error('No OpenAI API key configured.')
-        await startOpenAILiveVoiceChat(key, emit, executeLiveTool, desktopTaskLifecycle.finish)
-      } else if (provider === 'gemini') {
-        await startGeminiLiveVoiceChat(emit, executeLiveTool, desktopTaskLifecycle.finish, getLiveCharacterNames())
-      } else {
-        throw new Error('Save a Gemini or OpenAI API key before starting Live Chat.')
-      }
+      await startLiveVoiceChat(event.sender, 'chat:voice-event')
       return { ok: true }
     } catch (error) {
-      await desktopTaskLifecycle.finish()
       const message = sanitizeApiKeyText(error)
       return { ok: false, error: message }
     }
@@ -1501,6 +1918,54 @@ function registerIpcHandlers() {
       sendGeminiLiveMicrophoneAudio(pcmAudio)
       sendOpenAILiveMicrophoneAudio(pcmAudio)
     }
+  })
+  ipcMain.handle('voice:start', async (event) => {
+    if (event.sender !== win?.webContents) throw new Error('Unauthorized voice start request.')
+    await startLiveVoiceChat(event.sender, 'voice:event')
+    return { status: 'connected' }
+  })
+  ipcMain.handle('voice:stop', (event) => {
+    if (event.sender !== win?.webContents) throw new Error('Unauthorized voice stop request.')
+    webVoiceSessionActive = false
+    stopGeminiLiveVoiceChat()
+    stopOpenAILiveVoiceChat()
+    if (!event.sender.isDestroyed()) {
+      event.sender.send('voice:event', { type: 'status', status: 'disconnected' })
+    }
+    return { status: 'disconnected' }
+  })
+  ipcMain.on('voice:audio', (event, input: unknown) => {
+    if (event.sender !== win?.webContents) {
+      console.warn('[voice] Rejected audio from an untrusted WebContents.')
+      return
+    }
+    if (!webVoiceSessionActive) {
+      event.sender.send('voice:event', {
+        type: 'error',
+        message: 'Voice session is not connected.'
+      })
+      return
+    }
+    if (
+      typeof input !== 'string' ||
+      input.length === 0 ||
+      input.length > 1_398_104 ||
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(input)
+    ) {
+      if (!event.sender.isDestroyed()) {
+        event.sender.send('voice:event', { type: 'error', message: 'Voice audio data was invalid.' })
+      }
+      return
+    }
+    const pcmAudio = Buffer.from(input, 'base64')
+    if (pcmAudio.length === 0) {
+      if (!event.sender.isDestroyed()) {
+        event.sender.send('voice:event', { type: 'error', message: 'Voice audio data was invalid.' })
+      }
+      return
+    }
+    sendGeminiLiveMicrophoneAudio(pcmAudio)
+    sendOpenAILiveMicrophoneAudio(pcmAudio)
   })
   ipcMain.handle('chat:vision-frame', (event, source: unknown, data: unknown) => {
     if (event.sender !== win?.webContents) throw new Error('Unauthorized vision frame request.')
@@ -1711,7 +2176,7 @@ app.on('activate', () => {
   }
 })
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   if (!hasSingleInstanceLock) return
 
   process.env.SOX_PATH = getSoxExecutablePath()
@@ -1739,6 +2204,29 @@ app.whenReady().then(() => {
   startRemoteServer()
   setHighRamUsageHandler(dispatchHighRamAlert)
   registerIpcHandlers()
+  const extensionPath = app.isPackaged
+    ? path.join(process.resourcesPath, 'jarvis-extension')
+    : path.join(app.getAppPath(), 'webautomation-port', 'nanobrowser', 'dist')
+  nativeHost = new NativeHostBridge(
+    extensionPath,
+    (status) => win && !win.isDestroyed() && win.webContents.send('web-agent:status', status),
+    (conversationId, interaction) => win && !win.isDestroyed() &&
+      win.webContents.send('web-agent:prompt', { conversationId, interaction }),
+    (conversationId, promptId) => win && !win.isDestroyed() &&
+      win.webContents.send('web-agent:prompt-closed', { conversationId, promptId }),
+  )
+  try {
+    await nativeHost.start()
+  } catch (error) {
+    console.error('[web-agent] Native host failed to start.', error)
+  }
+  const webPort = await webPortModulePromise
+  webPort.configureWebPortRuntime({
+    getWindow: () => win,
+    nativeHost,
+    getApiKey: getGeminiKey,
+    getCreditOptimizationEnabled: () => creditOptimizationEnabled,
+  })
   const startHidden = isStartup && createTray()
   createWindow(!startHidden)
   startSystemMonitor()
