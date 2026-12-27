@@ -1,4 +1,5 @@
 import { app } from 'electron'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { executeCommand } from './commandRunner'
 
@@ -9,6 +10,40 @@ export interface AutoStartSettings {
 }
 
 const TASK_NAME = 'JarvisAutoStart'
+const PREFERENCE_FILE_NAME = 'auto-start-preference.json'
+let autoStartSetupError: string | null = null
+
+async function readAutoStartPreference(): Promise<boolean | null> {
+  const preferencePath = path.join(app.getPath('userData'), PREFERENCE_FILE_NAME)
+  try {
+    const parsed: unknown = JSON.parse(await readFile(preferencePath, 'utf8'))
+    if (
+      typeof parsed !== 'object'
+      || parsed === null
+      || !('enabled' in parsed)
+      || typeof parsed.enabled !== 'boolean'
+    ) {
+      throw new Error('Saved auto-start preference is invalid.')
+    }
+    return parsed.enabled
+  } catch (error) {
+    if (
+      typeof error === 'object'
+      && error !== null
+      && 'code' in error
+      && error.code === 'ENOENT'
+    ) {
+      return null
+    }
+    throw error
+  }
+}
+
+async function saveAutoStartPreference(enabled: boolean): Promise<void> {
+  const preferencePath = path.join(app.getPath('userData'), PREFERENCE_FILE_NAME)
+  await mkdir(path.dirname(preferencePath), { recursive: true })
+  await writeFile(preferencePath, JSON.stringify({ enabled }), 'utf8')
+}
 
 function quotePowerShell(value: string): string {
   return `'${value.replace(/'/g, "''")}'`
@@ -30,7 +65,14 @@ try {
     if ($task.Principal.UserId -ine $currentUser) {
       throw "The scheduled task '$taskName' belongs to another Windows account or principal and was not changed."
     }
-    if ($task.Description -notlike 'Jarvis managed startup task.*') {
+    $existingAction = @($task.Actions)[0]
+    $existingTrigger = @($task.Triggers)[0]
+    $isExpectedStartupTask =
+      $existingAction.Execute -ieq $expectedExecutable -and
+      $existingAction.Arguments -match '(^|\\s)--startup(\\s|$)' -and
+      $task.Principal.RunLevel -eq 'Highest' -and
+      $existingTrigger.CimClass.CimClassName -match 'Logon'
+    if ($task.Description -notlike 'Jarvis managed startup task.*' -and -not $isExpectedStartupTask) {
       throw "A different scheduled task already uses the name '$taskName'; it was not changed."
     }
   }
@@ -74,13 +116,14 @@ if ($task.Principal.UserId -ine $currentUser) {
   [pscustomobject]@{ enabled = $false; supported = $true; message = 'The JarvisAutoStart task belongs to another Windows account.' } | ConvertTo-Json -Compress
   exit 0
 }
-if ($task.Description -notlike 'Jarvis managed startup task.*') {
-  [pscustomobject]@{ enabled = $false; supported = $true; message = 'A different scheduled task already uses the name JarvisAutoStart.' } | ConvertTo-Json -Compress
-  exit 0
-}
 $action = @($task.Actions)[0]
 $trigger = @($task.Triggers)[0]
 $configured = $action.Execute -ieq $expectedExecutable -and $action.Arguments -match '(^|\\s)--startup(\\s|$)' -and $task.Principal.RunLevel -eq 'Highest' -and $trigger.CimClass.CimClassName -match 'Logon'
+$isManagedTask = $task.Description -like 'Jarvis managed startup task.*' -or $configured
+if (-not $isManagedTask) {
+  [pscustomobject]@{ enabled = $false; supported = $true; message = 'A different scheduled task already uses the name JarvisAutoStart.' } | ConvertTo-Json -Compress
+  exit 0
+}
 [pscustomobject]@{
   enabled = [bool]($configured -and $task.State -ne 'Disabled')
   supported = $true
@@ -130,12 +173,19 @@ export async function getAutoStartSettings(): Promise<AutoStartSettings> {
     return { enabled: false, supported: false, message: 'Auto-start can be configured from the installed app, not development mode.' }
   }
   try {
-    return await runTaskScript(createStatusScript(), 'check')
+    const settings = await runTaskScript(createStatusScript(), 'check')
+    if (settings.enabled) autoStartSetupError = null
+    if (!settings.enabled && autoStartSetupError) {
+      return { ...settings, message: `Automatic startup could not be enabled: ${autoStartSetupError}` }
+    }
+    return settings
   } catch (error) {
     return {
       enabled: false,
       supported: true,
-      message: error instanceof Error ? error.message : String(error),
+      message: autoStartSetupError
+        ? `Automatic startup could not be enabled: ${autoStartSetupError}`
+        : error instanceof Error ? error.message : String(error),
     }
   }
 }
@@ -147,5 +197,31 @@ export async function setAutoStartEnabled(enabled: boolean): Promise<AutoStartSe
   if (!app.isPackaged) {
     return { enabled: false, supported: false, message: 'Auto-start can be configured from the installed app, not development mode.' }
   }
-  return runTaskScript(createTaskScript(enabled), enabled ? 'register' : 'remove')
+  if (!enabled) await saveAutoStartPreference(false)
+  const settings = await runTaskScript(createTaskScript(enabled), enabled ? 'register' : 'remove')
+  if (settings.enabled !== enabled) throw new Error(settings.message)
+  await saveAutoStartPreference(enabled)
+  autoStartSetupError = null
+  return settings
+}
+
+export async function enableAutoStartByDefault(): Promise<void> {
+  if (process.platform !== 'win32' || !app.isPackaged) return
+  try {
+    const preference = await readAutoStartPreference()
+    if (preference !== null) return
+
+    const currentSettings = await getAutoStartSettings()
+    if (!currentSettings.supported) return
+    if (currentSettings.enabled) {
+      await saveAutoStartPreference(true)
+      return
+    }
+
+    const settings = await setAutoStartEnabled(true)
+    if (!settings.enabled) throw new Error(settings.message)
+  } catch (error) {
+    autoStartSetupError = error instanceof Error ? error.message : String(error)
+    throw error
+  }
 }

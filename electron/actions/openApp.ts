@@ -191,10 +191,10 @@ const APP_ALIASES: Record<string, string> = {
 export const OPEN_APP_TOOL = {
   name: 'open_app',
   description:
-    'Opens any application, website, or existing folder on the computer. Use this whenever ' +
-    'the user asks to open, launch, or start an app, website, program, or folder path. ' +
-    'For websites (YouTube, Gmail, Facebook, etc.) the URL will open in ' +
-    'the default browser. For WhatsApp: if the app is installed, it opens ' +
+    'Opens desktop applications or existing folders on the computer. Use this whenever ' +
+    'the user asks to open, launch, or start a desktop app, program, or folder path. ' +
+    'For Chrome/Edge website tasks, use the Jarvis Web Agent instead of opening the URL here. ' +
+    'For WhatsApp: if the app is installed, it opens ' +
     'the app; otherwise it opens WhatsApp Web. For a folder explicitly requested in VS Code, use open_folder_in_vscode instead. ' +
     'Always call the appropriate tool — never just say you opened it.',
   parameters: {

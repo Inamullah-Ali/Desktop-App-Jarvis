@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { app, safeStorage, shell } from 'electron'
 import { google, type gmail_v1 } from 'googleapis'
 import { CodeChallengeMethod, type Credentials } from 'google-auth-library'
-import type { GmailConnectionStatus } from '../../src/shared/gmail'
+import type { GmailConnectionStatus } from '../../src/types/gmail'
 
 const TOKEN_STORE_FILE = 'gmail-tokens.bin'
 const LOCAL_ACCOUNT_ID_FILE = 'local-account-id'

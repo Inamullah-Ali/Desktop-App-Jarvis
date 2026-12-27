@@ -15,7 +15,8 @@ import {
   YOUTUBE_SEARCH_TOOL, youtubeSearch,
   DOWNLOAD_MEDIA_TOOL, downloadMedia,
   DOWNLOAD_FILE_TOOL, downloadFile,
-  WEB_SEARCH_TOOL, webSearch
+  WEB_SEARCH_TOOL, webSearch,
+  DISTANCE_SEARCH_TOOL, distanceSearch
 } from './newsSearch'
 import { SET_REMINDER_TOOL, setReminder, SNOOZE_REMINDER_TOOL, snoozeReminder, LIST_REMINDERS_TOOL, listReminders, CANCEL_REMINDER_TOOL, cancelReminder } from './reminder'
 import { SYSTEM_MONITOR_TOOL, systemMonitorStatus } from './systemMonitor'
@@ -25,6 +26,7 @@ import { SHOPPING_SEARCH_TOOL, shoppingSearch } from './newsSearch'
 import { DEEP_RESEARCH_TOOL, deepResearch } from './deepResearch'
 import { WHATSAPP_APP_TOOL, executeWhatsAppAppTool } from './whatsappAppTool'
 import { JARVIS_WINDOW_CONTROL_TOOL, controlJarvisWindow } from './windowControl'
+import { isWebAgentRoutedToolName, LIVE_WEB_AGENT_TOOLS } from '../core/liveWebAgent'
 import { INSTALL_SOFTWARE_TOOL, installSoftware } from './softwareInstaller'
 import {
   ENSURE_USB_WRITABLE_TOOL,
@@ -94,6 +96,7 @@ export const ALL_TOOLS = [
   SHUTDOWN_COMPUTER_TOOL, SET_VOLUME_TOOL, SET_BRIGHTNESS_TOOL, TOGGLE_DARK_MODE_TOOL,
   FILE_CONTROLLER_TOOL, CREATE_DOCUMENT_TOOL, OPEN_FILE_TOOL, GET_WEATHER_TOOL, GET_NEWS_TOOL, GOOGLE_SEARCH_TOOL,
   IMAGE_SEARCH_TOOL, YOUTUBE_SEARCH_TOOL, DOWNLOAD_MEDIA_TOOL, DOWNLOAD_FILE_TOOL, WEB_SEARCH_TOOL,
+  DISTANCE_SEARCH_TOOL,
   SET_REMINDER_TOOL, SNOOZE_REMINDER_TOOL, LIST_REMINDERS_TOOL, CANCEL_REMINDER_TOOL,
   SYSTEM_MONITOR_TOOL, SEARCH_FILES_TOOL, UNDO_TOOL, SHOPPING_SEARCH_TOOL,
   EXPORT_DARAZ_ORDERS_TOOL, EXPORT_VISIBLE_WEB_DATA_TOOL,
@@ -104,10 +107,6 @@ export const ALL_TOOLS = [
   JARVIS_WINDOW_CONTROL_TOOL,
   GET_UI_TREE_TOOL, CLICK_ELEMENT_TOOL, TYPE_INTO_ELEMENT_TOOL,
   INSPECT_SCREEN_TOOL, CLICK_AT_TOOL, TYPE_TEXT_TOOL, PRESS_KEY_TOOL, SCROLL_TOOL, WAIT_TOOL,
-]
-
-export const GEMINI_LIVE_TOOLS = [
-  ...ALL_TOOLS,
 ]
 
 export const BROWSER_AGENT_TOOLS = [
@@ -151,14 +150,41 @@ export const BROWSER_AGENT_TOOLS = [
   { name: 'browser_scroll', description: 'Scroll the browser page.', parameters: { type: 'OBJECT', properties: { direction: { type: 'STRING' }, amount: { type: 'NUMBER' } } } },
   { name: 'browser_wait', description: 'Wait for browser page state.', parameters: { type: 'OBJECT', properties: { ms: { type: 'NUMBER' }, text: { type: 'STRING' } } } },
   { name: 'browser_handle_dialog', description: 'Handle a browser dialog.', parameters: { type: 'OBJECT', properties: { accept: { type: 'BOOLEAN' }, promptText: { type: 'STRING' } } } },
-  { name: 'browser_tabs', description: 'List, open, switch, or close browser tabs.', parameters: { type: 'OBJECT', properties: { action: { type: 'STRING' }, url: { type: 'STRING' }, tabId: { type: 'STRING' } } } },
+  {
+    name: 'browser_tabs',
+    description: 'List all open tabs in the connected browser, or open, switch, or close a tab. List immediately before closing and use only the exact listed tabId; ask which one if the target is ambiguous.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: { type: 'STRING', enum: ['list', 'open', 'select', 'close'] },
+        url: { type: 'STRING' },
+        tabId: { type: 'NUMBER' },
+      },
+      required: ['action'],
+    },
+  },
   { name: 'browser_context', description: 'Read current browser context.', parameters: { type: 'OBJECT', properties: { fast: { type: 'BOOLEAN' } } } },
   { name: 'browser_ask_user', description: 'Ask the user for non-secret browser clarification.', parameters: { type: 'OBJECT', properties: { prompt: { type: 'STRING' } } } },
   { name: 'select_dropdown', description: 'Select a native dropdown option.', parameters: { type: 'OBJECT', properties: { ref: { type: 'STRING' }, name: { type: 'STRING' } } } },
 ] as const
 
+export const GEMINI_LIVE_TOOLS = [
+  ...ALL_TOOLS.filter(
+    (tool) =>
+      !isWebAgentRoutedToolName(tool.name) &&
+      tool.name !== 'inspect_screen' &&
+      tool.name !== 'export_daraz_orders_to_excel' &&
+      tool.name !== 'export_visible_web_data_to_excel',
+  ),
+  ...LIVE_WEB_AGENT_TOOLS,
+]
+
 export const TEXT_CHAT_TOOLS = [
-  ...ALL_TOOLS.filter((tool) => tool.name !== 'google_search' && tool.name !== 'youtube_search'),
+  ...ALL_TOOLS.filter(
+    (tool) =>
+      !isWebAgentRoutedToolName(tool.name) &&
+      tool.name !== 'youtube_search',
+  ),
   ...BROWSER_AGENT_TOOLS,
   DEEP_RESEARCH_TOOL,
 ]
@@ -194,6 +220,7 @@ export const TOOL_HANDLERS: Record<string, ToolHandler> = {
   download_media: (args) => downloadMedia(args),
   download_file: (args) => downloadFile(args),
   web_search: (args) => webSearch(args),
+  distance_search: (args) => distanceSearch(args),
   deep_research: (args) => deepResearch(args),
   set_reminder: (args) => setReminder(args),
   snooze_reminder: (args) => snoozeReminder(args),

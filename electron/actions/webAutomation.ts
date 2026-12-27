@@ -89,13 +89,13 @@ export async function openDarazInChrome(): Promise<string> {
 export const EXPORT_DARAZ_ORDERS_TOOL = {
   name: 'export_daraz_orders_to_excel',
   description:
-    'Creates an Excel workbook from order fields visible in the latest Chromux snapshot. Call only after the user has manually completed login/security checks and the visible page is verified as My Orders. Never use it to bypass a block or infer hidden order data.',
+    'Creates an Excel workbook from order fields visible in the latest browser snapshot. Call only after the user has completed login/security checks and the visible page is verified as My Orders. Never use it to bypass a block or infer hidden order data.',
   parameters: {
     type: 'OBJECT',
     properties: {
       visible_page_text: {
         type: 'STRING',
-        description: 'Relevant order-page text copied from the latest Chromux snapshot, including visible order IDs, dates, totals, and statuses.',
+        description: 'Relevant order-page text from the latest browser snapshot, including visible order IDs, dates, totals, and statuses.',
       },
     },
     required: ['visible_page_text'],

@@ -2,7 +2,7 @@ import { access, mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { app, BrowserWindow } from 'electron'
 import WhatsApp from 'wwebjs-electron'
-import type { WhatsAppConnectionState } from '../../src/shared/whatsapp'
+import type { WhatsAppConnectionState } from '../../src/types/whatsapp'
 
 const SESSION_DIRECTORY = 'whatsapp-auth'
 const SESSION_READY_FILE = 'whatsapp-auth/ready'

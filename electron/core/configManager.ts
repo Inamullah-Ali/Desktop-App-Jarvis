@@ -3,6 +3,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { safeStorage } from 'electron'
 import { getAccountDataDirectory } from './accountData'
+import { isApiKeySyncSnapshot, type ApiKeySyncSnapshot } from './apiKeySync'
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite'
 
@@ -35,6 +36,7 @@ type StoredGeminiApiConfiguration = Omit<GeminiApiConfigurationSummary, 'active'
 
 const GEMINI_CONFIGURATION_FIELD = 'gemini_configurations'
 const ACTIVE_GEMINI_CONFIGURATION_FIELD = 'active_gemini_configuration_id'
+const API_KEY_SYNC_PASSPHRASE_FIELD = 'api_key_sync_passphrase_encrypted'
 const LEGACY_PLAYWRIGHT_MCP_EXTENSION_TOKEN_FIELD = 'playwright_mcp_extension_token_encrypted'
 
 export function setConfigAccount(userId: string | null): void {
@@ -181,10 +183,19 @@ function migrateLegacyApiKeys(): void {
 }
 
 function getAccountConfigWithMigratedKeys(): Record<string, any> {
-  const config = loadConfig()
+  let config = loadConfig()
   if (typeof config.gemini_api_key === 'string' || typeof config.openai_api_key === 'string') {
     migrateLegacyApiKeys()
-    return loadConfig()
+    config = loadConfig()
+  }
+  const configurations = readGeminiConfigurations(config)
+  const activeId = config[ACTIVE_GEMINI_CONFIGURATION_FIELD]
+  if (
+    configurations.length > 0
+    && (typeof activeId !== 'string' || !configurations.some((configuration) => configuration.id === activeId))
+  ) {
+    config[ACTIVE_GEMINI_CONFIGURATION_FIELD] = configurations[0].id
+    saveConfig(config)
   }
   return config
 }
@@ -288,10 +299,16 @@ export function addGeminiApiConfiguration(input: {
   const configurations = readGeminiConfigurations(config)
   configurations.push(configuration)
   config[GEMINI_CONFIGURATION_FIELD] = configurations
+  const configuredActiveId = config[ACTIVE_GEMINI_CONFIGURATION_FIELD]
+  const activeId = typeof configuredActiveId === 'string'
+    && configurations.some((candidate) => candidate.id === configuredActiveId)
+    ? configuredActiveId
+    : configuration.id
+  if (activeId === configuration.id) {
+    config[ACTIVE_GEMINI_CONFIGURATION_FIELD] = activeId
+    config.chat_provider = 'gemini'
+  }
   saveConfig(config)
-  const activeId = typeof config[ACTIVE_GEMINI_CONFIGURATION_FIELD] === 'string'
-    ? config[ACTIVE_GEMINI_CONFIGURATION_FIELD] as string
-    : null
   return summarizeGeminiConfiguration(configuration, activeId)
 }
 
@@ -430,6 +447,105 @@ export function getOpenAIKey(): string | null {
   const encrypted = config.openai_api_key_encrypted
   if (typeof encrypted === 'string' && encrypted) return decryptApiKey(encrypted)
   return null
+}
+
+export function getApiKeySyncState(): {
+  hasLocalKeys: boolean
+  hasCachedPassphrase: boolean
+} {
+  const config = getAccountConfigWithMigratedKeys()
+  return {
+    hasLocalKeys:
+      readGeminiConfigurations(config).length > 0
+      || (typeof config.openai_api_key_encrypted === 'string' && config.openai_api_key_encrypted.length > 0),
+    hasCachedPassphrase:
+      typeof config[API_KEY_SYNC_PASSPHRASE_FIELD] === 'string'
+      && config[API_KEY_SYNC_PASSPHRASE_FIELD].length > 0,
+  }
+}
+
+export function cacheApiKeySyncPassphrase(passphrase: string): void {
+  patchConfig({ [API_KEY_SYNC_PASSPHRASE_FIELD]: encryptApiKey(passphrase) })
+}
+
+export function getCachedApiKeySyncPassphrase(): string | null {
+  const encrypted = getAccountConfigWithMigratedKeys()[API_KEY_SYNC_PASSPHRASE_FIELD]
+  return typeof encrypted === 'string' && encrypted ? decryptApiKey(encrypted) : null
+}
+
+export function createApiKeySyncSnapshot(): ApiKeySyncSnapshot | null {
+  const config = getAccountConfigWithMigratedKeys()
+  const geminiConfigurations = readGeminiConfigurations(config).map((configuration) => ({
+    id: configuration.id,
+    label: configuration.label,
+    accountLabel: configuration.accountLabel,
+    projectLabel: configuration.projectLabel,
+    apiKey: decryptApiKey(configuration.encryptedApiKey),
+  }))
+  const encryptedOpenAIKey = config.openai_api_key_encrypted
+  const openaiApiKey =
+    typeof encryptedOpenAIKey === 'string' && encryptedOpenAIKey
+      ? decryptApiKey(encryptedOpenAIKey)
+      : null
+  if (geminiConfigurations.length === 0 && !openaiApiKey) return null
+  const activeId = config[ACTIVE_GEMINI_CONFIGURATION_FIELD]
+  const configuredProvider = config.chat_provider
+  const chatProvider =
+    configuredProvider === 'openai' && openaiApiKey
+      ? 'openai'
+      : configuredProvider === 'gemini' && geminiConfigurations.length > 0
+        ? 'gemini'
+        : geminiConfigurations.length > 0
+          ? 'gemini'
+          : openaiApiKey
+            ? 'openai'
+            : null
+  const snapshot: ApiKeySyncSnapshot = {
+    version: 1,
+    geminiConfigurations,
+    activeGeminiConfigurationId:
+      typeof activeId === 'string' && geminiConfigurations.some((configuration) => configuration.id === activeId)
+        ? activeId
+        : geminiConfigurations[0]?.id ?? null,
+    openaiApiKey,
+    chatProvider,
+  }
+  if (!isApiKeySyncSnapshot(snapshot)) throw new Error('Local API key data cannot be synchronized.')
+  return snapshot
+}
+
+export function restoreApiKeySyncSnapshot(snapshot: unknown): void {
+  if (!isApiKeySyncSnapshot(snapshot)) throw new Error('The cloud API key data is invalid.')
+  const config = getAccountConfigWithMigratedKeys()
+  config[GEMINI_CONFIGURATION_FIELD] = snapshot.geminiConfigurations.map((configuration) => ({
+    id: configuration.id,
+    label: cleanConfigurationLabel(configuration.label, 'Configuration label', true, configuration.apiKey),
+    accountLabel: cleanConfigurationLabel(configuration.accountLabel, 'Account label', false, configuration.apiKey),
+    projectLabel: cleanConfigurationLabel(configuration.projectLabel, 'Project label', false, configuration.apiKey),
+    encryptedApiKey: encryptApiKey(configuration.apiKey),
+    status: 'not_tested' as const,
+    lastTestedAt: null,
+    lastError: null,
+  }))
+  if (snapshot.geminiConfigurations.length === 0) {
+    delete config[GEMINI_CONFIGURATION_FIELD]
+    delete config[ACTIVE_GEMINI_CONFIGURATION_FIELD]
+  } else {
+    config[ACTIVE_GEMINI_CONFIGURATION_FIELD] = snapshot.activeGeminiConfigurationId
+  }
+  if (snapshot.openaiApiKey) {
+    config.openai_api_key_encrypted = encryptApiKey(snapshot.openaiApiKey)
+  } else {
+    delete config.openai_api_key_encrypted
+  }
+  const provider =
+    snapshot.chatProvider === 'openai' && snapshot.openaiApiKey
+      ? 'openai'
+      : snapshot.geminiConfigurations.length > 0
+        ? 'gemini'
+        : 'openai'
+  config.chat_provider = provider
+  saveConfig(config)
 }
 
 export function hasOpenAIApiKey(): boolean {

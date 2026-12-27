@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
@@ -14,11 +14,10 @@ import type {
   WebAgentBrowserAvailability,
   WebAgentBrowserSettings,
   WebAgentStatus
-} from '../../src/shared/webAgent'
+} from '../../src/types/webAgent'
 
 const HOST_NAME = 'com.jarvis.web_agent'
 const EXTENSION_ID = 'mfmnkdhpnaebfiobcoajincgknnepodl'
-const PIPE_NAME = '\\\\.\\pipe\\jarvis-web-agent'
 const BROWSER_SETTINGS_FILE = 'web-agent-browser.json'
 const execFileAsync = promisify(execFile)
 const BROWSER_ACTION_TIMEOUT_MS = 30_000
@@ -77,6 +76,7 @@ export class NativeHostBridge {
   #server: Server | null = null
   #host: Socket | null = null
   #pendingHostSockets = new Set<Socket>()
+  #authenticatedHostSockets = new Set<Socket>()
   #buffers = new Map<Socket, string>()
   #pending = new Map<string, PendingBrowserAction>()
   #pendingInteractions = new Map<string, WebAgentInteraction>()
@@ -89,6 +89,7 @@ export class NativeHostBridge {
   #browserLaunched = false
   #browserProcess: ChildProcess | null = null
   #nativeMessagingConnected = false
+  #authToken = ''
   #enabled = false
   #preferredBrowser: WebAgentBrowser = 'edge'
   #availableBrowsers: WebAgentBrowserAvailability = { edge: false, chrome: false }
@@ -187,8 +188,25 @@ export class NativeHostBridge {
       throw new Error(`Native Messaging host executable not found at ${hostExecutable}.`)
     }
 
-    const manifestPath = join(app.getPath('userData'), 'native-host-manifest.json')
+    const authToken = randomBytes(32).toString('hex')
     await mkdir(app.getPath('userData'), { recursive: true })
+    this.#availableBrowsers = this.#detectBrowsers()
+    this.#preferredBrowser = await this.#loadPreferredBrowser()
+    this.#enabled = await this.#loadEnabled()
+
+    this.#server = createServer((socket) => this.#attachHost(socket))
+    await new Promise<void>((resolve, reject) => {
+      this.#server?.once('error', reject)
+      this.#server?.listen({ host: '127.0.0.1', port: 0, exclusive: true }, resolve)
+    })
+    const address = this.#server.address()
+    if (!address || typeof address === 'string') {
+      this.#server.close()
+      this.#server = null
+      throw new Error('The Jarvis Web Agent could not open its local connection.')
+    }
+
+    const manifestPath = join(app.getPath('userData'), 'native-host-manifest.json')
     await writeFile(
       manifestPath,
       JSON.stringify({
@@ -200,38 +218,47 @@ export class NativeHostBridge {
       }),
       'utf8'
     )
-    for (const registryPath of Object.values(BROWSER_REGISTRY_PATH)) {
-      await execFileAsync('reg.exe', [
-        'add',
-        registryPath,
-        '/ve',
-        '/t',
-        'REG_SZ',
-        '/d',
-        manifestPath,
-        '/f'
-      ])
+    this.#authToken = authToken
+    try {
+      for (const registryPath of Object.values(BROWSER_REGISTRY_PATH)) {
+        await execFileAsync('reg.exe', [
+          'add',
+          registryPath,
+          '/ve',
+          '/t',
+          'REG_SZ',
+          '/d',
+          manifestPath,
+          '/f'
+        ])
+        await execFileAsync('reg.exe', [
+          'add',
+          registryPath,
+          '/v',
+          'JarvisToken',
+          '/t',
+          'REG_SZ',
+          '/d',
+          authToken,
+          '/f'
+        ])
+        await execFileAsync('reg.exe', [
+          'add',
+          registryPath,
+          '/v',
+          'JarvisPort',
+          '/t',
+          'REG_DWORD',
+          '/d',
+          String(address.port),
+          '/f'
+        ])
+      }
+    } catch (error) {
+      this.#server.close()
+      this.#server = null
+      throw error
     }
-
-    this.#availableBrowsers = this.#detectBrowsers()
-    this.#preferredBrowser = await this.#loadPreferredBrowser()
-    this.#enabled = await this.#loadEnabled()
-
-    this.#server = createServer((socket) => this.#attachHost(socket))
-    await new Promise<void>((resolve, reject) => {
-      this.#server?.once('error', (error) => {
-        if ((error as NodeJS.ErrnoException).code === 'EADDRINUSE') {
-          reject(
-            new Error(
-              'Another Jarvis instance is already using the Web Agent. Close it before starting Jarvis again.'
-            )
-          )
-          return
-        }
-        reject(error)
-      })
-      this.#server?.listen(PIPE_NAME, () => resolve())
-    })
     console.info('[web-agent] Native Messaging host registered for Edge and Chrome.')
   }
 
@@ -295,6 +322,12 @@ export class NativeHostBridge {
       JSON.stringify({ preferred: browser, enabled: true }),
       'utf8'
     )
+    try {
+      await this.#waitForNativeMessagingConnection()
+    } catch (error) {
+      this.#setStatus('disconnected')
+      throw error
+    }
     return this.#status
   }
 
@@ -681,25 +714,7 @@ export class NativeHostBridge {
     }
 
     this.#setStatus('connecting')
-    const args =
-      browser === 'chrome'
-        ? [
-            `--disable-extensions-except=${extensionPath}`,
-            `--load-extension=${extensionPath}`,
-            '--disable-features=DisableLoadExtensionCommandLineSwitch',
-            '--no-first-run',
-            '--new-window'
-          ]
-        : [
-            `--user-data-dir=${join(app.getPath('userData'), 'web-agent-edge-profile')}`,
-            `--disable-extensions-except=${extensionPath}`,
-            `--load-extension=${extensionPath}`,
-            '--no-first-run',
-            '--new-window'
-          ]
-    if (browser === 'edge') {
-      await mkdir(join(app.getPath('userData'), 'web-agent-edge-profile'), { recursive: true })
-    }
+    const args = ['--new-window']
     try {
       const child = spawn(executable, args, { detached: true, stdio: 'ignore' })
       this.#browserProcess = child
@@ -755,6 +770,7 @@ export class NativeHostBridge {
     })
     socket.on('close', () => {
       this.#pendingHostSockets.delete(socket)
+      this.#authenticatedHostSockets.delete(socket)
       this.#buffers.delete(socket)
       if (this.#host !== socket) return
       this.#host = null
@@ -766,15 +782,34 @@ export class NativeHostBridge {
       this.#rejectConnectionWaiters(error)
       this.#rejectPendingActions(error)
     })
-    socket.on('error', (error) => console.error('Jarvis native host pipe failed.', error))
+    socket.on('error', (error) => console.error('Jarvis native host connection failed.', error))
   }
 
   async #handleLine(socket: Socket, line: string): Promise<void> {
-    let envelope: { type?: string; message?: NativeMessage }
+    let envelope: { type?: string; token?: string; message?: NativeMessage }
     try {
       envelope = JSON.parse(line) as typeof envelope
     } catch (error) {
       console.error('Jarvis native host sent invalid JSON.', error)
+      return
+    }
+    if (envelope.type === 'host-auth') {
+      const providedToken = envelope.token
+      const expected = Buffer.from(this.#authToken, 'hex')
+      const provided = typeof providedToken === 'string' && /^[a-f0-9]{64}$/i.test(providedToken)
+        ? Buffer.from(providedToken, 'hex')
+        : Buffer.alloc(0)
+      if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
+        console.error('[web-agent] Rejected a native host with an invalid connection token.')
+        socket.destroy()
+        return
+      }
+      this.#authenticatedHostSockets.add(socket)
+      return
+    }
+    if (!this.#authenticatedHostSockets.has(socket)) {
+      console.error('[web-agent] Rejected a native host before connection authentication.')
+      socket.destroy()
       return
     }
     if (envelope.type === 'host-connected') {

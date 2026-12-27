@@ -78,6 +78,13 @@ contextBridge.exposeInMainWorld('jarvis', {
   testGeminiApiConfiguration: (id) => ipcRenderer.invoke('config:gemini-test', id),
   activateGeminiApiConfiguration: (id) => ipcRenderer.invoke('config:gemini-activate', id),
   removeGeminiApiConfiguration: (id) => ipcRenderer.invoke('config:gemini-remove', id),
+  getApiKeySyncState: () => ipcRenderer.invoke('api-key-sync:state'),
+  prepareApiKeySync: (passphrase) => ipcRenderer.invoke('api-key-sync:prepare', passphrase),
+  createApiKeySyncSnapshot: () => ipcRenderer.invoke('api-key-sync:export'),
+  restoreApiKeySyncSnapshot: (snapshot, passphrase) =>
+    ipcRenderer.invoke('api-key-sync:restore', snapshot, passphrase),
+  restoreCachedApiKeySyncSnapshot: (snapshot) =>
+    ipcRenderer.invoke('api-key-sync:restore-cached', snapshot),
   getChatProvider: () => ipcRenderer.invoke('config:get-chat-provider'),
   getAssistantName: () => ipcRenderer.invoke('config:get-assistant-name'),
   getUserName: () => ipcRenderer.invoke('config:get-user-name'),
@@ -131,7 +138,7 @@ contextBridge.exposeInMainWorld('jarvis', {
     ipcRenderer.on('chat:chunk', handler)
     return () => ipcRenderer.off('chat:chunk', handler)
   },
-  chatSendVoice: () => ipcRenderer.invoke('chat:send-voice'),
+  chatSendVoice: (conversationId) => ipcRenderer.invoke('chat:send-voice', conversationId),
   chatSwitchCharacter: (text) => ipcRenderer.invoke('chat:switch-character', text),
   chatStopVoice: () => ipcRenderer.invoke('chat:stop-voice'),
   setVisionPermission: (source, enabled) => ipcRenderer.invoke('chat:set-vision-permission', source, enabled),
@@ -173,6 +180,11 @@ contextBridge.exposeInMainWorld('jarvis', {
   },
 
   userLoggedIn: (userId) => ipcRenderer.invoke('user:logged-in', userId),
+  onApiKeyConfigurationsChanged: (callback) => {
+    const handler = () => callback()
+    ipcRenderer.on('config:api-keys-changed', handler)
+    return () => ipcRenderer.off('config:api-keys-changed', handler)
+  },
   googleLoginWithSystemBrowser: (clientId) =>
     ipcRenderer.invoke('auth:google-system-browser', clientId),
 
@@ -324,6 +336,7 @@ contextBridge.exposeInMainWorld('api', {
   setPreferredWebAgentBrowser: (browser) => invokeSafe('web-agent:set-browser', browser, { preferred: browser, available: { edge: false, chrome: false } }),
   enableWebAgent: (browser) => invokeSafe('web-agent:enable', browser, { status: 'disconnected' }),
   openWebAgentExtensionsPage: (browser) => invokeSafe('web-agent:open-extensions', browser, undefined),
+  openBundledExtensionFolder: () => ipcRenderer.invoke('web-agent:open-extension-folder'),
   onWebAgentStatus: (callback) => onSafe('web-agent:status', callback),
   onWebAgentPrompt: (callback) => onSafe('web-agent:prompt', (payload) => callback(payload.conversationId, payload.interaction)),
   onWebAgentPromptClosed: (callback) => onSafe('web-agent:prompt-closed', (payload) => callback(payload.conversationId, payload.promptId)),

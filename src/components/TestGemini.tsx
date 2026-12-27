@@ -1,5 +1,6 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { loadLiveCharacterNames } from '../utils/liveCharacterNames'
+import ApiKeySyncSettings from './ApiKeySyncSettings'
 
 type GeminiConfiguration = {
   id: string
@@ -28,7 +29,11 @@ const emptyGeminiDraft: GeminiConfigurationDraft = {
   projectLabel: '',
 }
 
-export default function TestGemini() {
+type TestGeminiProps = {
+  onApiKeyStatusChange?: (configured: boolean) => void
+}
+
+export default function TestGemini({ onApiKeyStatusChange }: TestGeminiProps) {
   const [geminiConfigurations, setGeminiConfigurations] = useState<GeminiConfiguration[]>([])
   const [geminiDraft, setGeminiDraft] = useState<GeminiConfigurationDraft>(emptyGeminiDraft)
   const [openaiApiKey, setOpenaiApiKey] = useState('')
@@ -54,15 +59,21 @@ export default function TestGemini() {
   // ✅ Naya: Command prefix
   const [commandPrefix, setCommandPrefix] = useState('Jarvis')
 
-  const refreshApiConfigurations = async () => {
-    const [configurations, _provider, hasOpenAI] = await Promise.all([
+  const refreshApiConfigurations = useCallback(async () => {
+    const [configurations, hasOpenAI, configured] = await Promise.all([
       window.jarvis.listGeminiApiConfigurations(),
-      window.jarvis.getChatProvider(),
       window.jarvis.hasOpenAIApiKey(),
+      window.jarvis.isConfigured(),
     ])
     setGeminiConfigurations(configurations)
     setOpenaiConfigured(hasOpenAI)
-  }
+    onApiKeyStatusChange?.(configured)
+  }, [onApiKeyStatusChange])
+
+  const handleApiKeySyncStatusChange = useCallback((configured: boolean) => {
+    onApiKeyStatusChange?.(configured)
+    void refreshApiConfigurations()
+  }, [onApiKeyStatusChange, refreshApiConfigurations])
 
   // ── Load current config on mount ─────────────────────────────────────────
   useEffect(() => {
@@ -99,7 +110,7 @@ export default function TestGemini() {
     window.jarvis.getCommandPrefix().then((p) => {
       if (p) setCommandPrefix(p)
     })
-  }, [])
+  }, [refreshApiConfigurations])
 
   const saveGeminiConfiguration = async () => {
     if (!geminiDraft.apiKey.trim()) {
@@ -323,6 +334,10 @@ export default function TestGemini() {
         </p>
       </div>
 
+      <ApiKeySyncSettings
+        onApiKeyStatusChange={handleApiKeySyncStatusChange}
+      />
+
       <div style={section}>
         <h3 style={{ marginTop: 0 }}>Assistant Info</h3>
         <label style={label}>Boy Assistant Name</label>
@@ -428,7 +443,8 @@ export default function TestGemini() {
           <span>Start with Windows (Admin Mode)</span>
         </label>
         <p style={{ color: '#888', fontSize: 12, marginBottom: 0 }}>
-          Registers the visible JarvisAutoStart scheduled task for this Windows account only, with highest privileges.
+          Auto-start is enabled automatically the first time the installed app runs; you can turn it off here.
+          While Jarvis is running, including hidden in the system tray, Windows and display sleep are prevented.
           At sign-in, Jarvis starts hidden in the system tray; use the tray icon to show or quit it.
         </p>
         <p

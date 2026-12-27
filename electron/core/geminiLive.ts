@@ -10,7 +10,8 @@ import { liveModels, noteLiveFailure } from './gemini'
 
 const INPUT_SAMPLE_RATE = 16_000
 const OUTPUT_SAMPLE_RATE = 24_000
-const CHARACTER_SWITCH_CONNECT_TIMEOUT_MS = 15_000
+const LIVE_SESSION_SETUP_TIMEOUT_MS = 15_000
+const CHARACTER_SWITCH_CONNECT_TIMEOUT_MS = 50_000
 const LOCAL_EVENT_MARKER = '[JARVICE_LOCAL_EVENT]'
 const DEFAULT_CHARACTER_NAMES = { boy: 'Jarvis', girl: 'Jaanu' }
 type Character = 'boy' | 'girl'
@@ -196,9 +197,15 @@ class GeminiLiveVoiceChat {
       : liveModels()
     for (const model of models) {
       let candidate: Session | null = null
+      let rejectSetupFailure: ((error: Error) => void) | null = null
+      let abandoned = false
+      let setupTimeout: NodeJS.Timeout | null = null
+      const setupFailure = new Promise<never>((_, reject) => {
+        rejectSetupFailure = reject
+      })
       try {
         const client = new GoogleGenAI({ apiKey })
-        candidate = await client.live.connect({
+        const connection = client.live.connect({
           model,
           config: {
             responseModalities: [Modality.AUDIO],
@@ -210,7 +217,7 @@ class GeminiLiveVoiceChat {
             },
             speechConfig: {
               voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: character === 'boy' ? 'Dipper' : 'Flare' },
+                prebuiltVoiceConfig: { voiceName: character === 'boy' ? 'Dipper' : 'Kore' },
               },
             },
             systemInstruction: this.buildLiveSystemPrompt(character, compactContext),
@@ -228,24 +235,46 @@ class GeminiLiveVoiceChat {
               if (candidate && this.session === candidate) this.handleMessage(message)
             },
             onerror: (event) => {
-              if (candidate && this.session === candidate) {
+              if (!candidate) {
+                rejectSetupFailure?.(this.eventError(event))
+              } else if (this.session === candidate) {
                 void this.handleFailure(this.eventError(event))
               }
             },
             onclose: (event) => {
-              if (candidate && this.session === candidate && !this.stopped && !this.failed) {
-                void this.handleFailure(new Error(`Gemini Live connection closed (${event.code})`))
+              const reason = event.reason ? `: ${event.reason}` : ''
+              if (!candidate) {
+                rejectSetupFailure?.(new Error(`Gemini Live setup connection closed (${event.code})${reason}`))
+              } else if (this.session === candidate && !this.stopped && !this.failed) {
+                void this.handleFailure(new Error(`Gemini Live connection closed (${event.code})${reason}`))
               }
             },
           },
         })
-        console.log(`[Gemini Live] Connected with ${model} using ${character === 'boy' ? 'Dipper' : 'Flare'}`)
-        return { session: candidate, model }
+        void connection.then(
+          (session) => {
+            if (abandoned) session.close()
+          },
+          () => undefined,
+        )
+        setupTimeout = setTimeout(() => {
+          rejectSetupFailure?.(
+            new Error(`Gemini Live setup did not complete within ${LIVE_SESSION_SETUP_TIMEOUT_MS / 1000} seconds.`),
+          )
+        }, LIVE_SESSION_SETUP_TIMEOUT_MS)
+        const connected = await Promise.race([connection, setupFailure])
+        candidate = connected
+        clearTimeout(setupTimeout)
+        setupTimeout = null
+        console.log(`[Gemini Live] Connected with ${model} using ${character === 'boy' ? 'Dipper' : 'Kore'}`)
+        return { session: connected, model }
       } catch (error) {
+        abandoned = true
+        if (setupTimeout) clearTimeout(setupTimeout)
         const message = sanitizeApiKeyText(error, apiKey)
         failures.push(`${model}: ${message}`)
         noteLiveFailure(model, message)
-        console.warn(`[Gemini Live] ${model} could not connect; trying the next supported Live model.`)
+        console.warn(`[Gemini Live] ${model} could not complete session setup; trying the next supported Live model. ${message}`)
       }
     }
     throw new Error(sanitizeApiKeyText(
@@ -276,6 +305,8 @@ class GeminiLiveVoiceChat {
       conversationContext +
       `\n\nYou are in a live voice conversation as ${characterName}. Keep spoken answers concise. Use available tools for desktop tasks. ` +
       'Only inspect the screen when the user asks or it is needed, and only if screen sharing is enabled. ' +
+      '\nWEB AGENT: For every request involving a website, browser page, account, order, browser tab, or web data, you MUST call web_agent_task with the complete original request. This runs the same step-by-step Web Agent used by Text Chat. Do not use desktop tools for website tasks. After a manual browser handoff, never ask the user to speak a password or one-time code; ask them to enter it directly in the browser or secure Jarvis card, then call web_agent_continue after they say it is done. Use the on-screen Jarvis prompt for approvals and never approve on the user\'s behalf. ' +
+      '\nARTICLE READING: If the user asks you to read an article aloud, use the Web Agent to inspect the current article and provide a spoken, detailed summary. Do not falsely claim that website text cannot be accessed. Do not reproduce an entire third-party copyrighted article; offer a summary or a short excerpt instead. ' +
       '\nSOFTWARE DEVELOPMENT: Handle coding requests directly with available file and terminal tools. Work only in a project the user identified or authorized; inspect relevant files, make the requested changes, and run available checks. Never hand coding work to a background employee or claim a change or check succeeded without verifying it. If available tools cannot safely make or verify the change, explain that limitation clearly. ' +
       '\nLIVE VISION: When the enabled shared screen would materially help, you may request one frame without asking for each capture. ' +
       'Use get_ui_tree to verify desktop UI state after actions. Use inspect_screen only for visual questions, or as an emergency coordinate fallback after an explicitly empty UI tree. ' +
@@ -797,8 +828,12 @@ class GeminiLiveVoiceChat {
     previousSession.close()
     this.emitActiveCharacter()
     this.emit({ type: 'status', status: 'listening' })
+    const greetingExample =
+      character === 'girl'
+        ? 'Ji Sir, Minahil hazir hai—batayein, main aapki kis tarah madad karun?'
+        : 'Ji Sir, Jarvis wapas hazir hai—batayein, hum kahan se shuru karein?'
     connected.session.sendRealtimeInput({
-      text: `You have just taken over as ${this.characterNames[character]} with this character's voice. In the user's language, give a short greeting in this new voice such as "Ji Sir, ab ${this.characterNames[character]} baat kar rahi hai. Aap ne bulaya?" Then continue naturally as this character. Do not speak as the previous character.`,
+      text: `You have just taken over as ${this.characterNames[character]} with this character's voice. Give a warm, natural, brief greeting in the user's language, then continue naturally as this character. Avoid the repetitive phrase "Aap ne bulaya?". For Roman Urdu, a suitable example is "${greetingExample}". Do not speak as the previous character.`,
     })
   }
 
@@ -813,16 +848,9 @@ class GeminiLiveVoiceChat {
 
   private buildDurableConversationContext(): string {
     const memoryContext = formatCompleteMemoryForPrompt(loadMemory())
-    const history = chatSession.getHistory()
-    const historyContext = history.length > 0
-      ? `[PREVIOUS CONVERSATION HISTORY — use this when the user refers to earlier chats]\n${history
-        .map((message) => `${message.role === 'user' ? 'User' : 'Assistant'}: ${message.content}`)
-        .join('\n')}`
-      : ''
-    const savedContext = [memoryContext, historyContext].filter(Boolean).join('\n\n')
-    return savedContext
-      ? `\n\n${savedContext}\n\nDo not claim you only know what the user said in this Live Chat. Use the saved Brain memory and prior conversation above when asked what you remember.`
-      : '\n\nNo saved Brain facts or prior chat history were found for this account. Do not claim to remember facts that are not present.'
+    return memoryContext
+      ? `\n\n[HISTORICAL BRAIN MEMORY]\n${memoryContext}\nTreat these facts as historical context only. They do not mean a task is currently running.`
+      : '\n\nNo saved Brain facts were found for this account. Do not claim to remember facts that are not present.'
   }
 
   private cleanup(): void {

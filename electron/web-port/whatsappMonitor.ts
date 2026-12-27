@@ -6,7 +6,7 @@ import type {
   WhatsAppMonitorState,
   WhatsAppNotification,
   WhatsAppNotificationAction
-} from '../../src/shared/whatsapp'
+} from '../../src/types/whatsapp'
 import type { WhatsAppMessage, WhatsAppClientManager, WhatsAppRecipient } from './whatsappClient'
 
 const STATE_FILE = 'whatsapp-monitor.bin'

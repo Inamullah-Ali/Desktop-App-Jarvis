@@ -5,6 +5,7 @@ import {
   dialog,
   ipcMain,
   powerMonitor,
+  powerSaveBlocker,
   session,
   desktopCapturer,
   screen,
@@ -13,6 +14,7 @@ import {
   Tray,
   nativeImage,
   safeStorage,
+  type IpcMainInvokeEvent,
   type WebContents,
 } from 'electron'
 import { execFile, spawn } from 'node:child_process'
@@ -24,6 +26,15 @@ import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import { chatSession, executeToolWithProgress, setBrowserToolExecutor, type DesktopTaskProgress } from './core/chatSession'
+import {
+  createLiveWebAgentExecutor,
+  getBrowserAppControlRequest,
+  getWebAgentTaskForToolCall,
+  isLikelyWebAgentRequest,
+  LIVE_WEB_AGENT_CONTINUE_TOOL_NAME,
+  LIVE_WEB_AGENT_TASK_TOOL_NAME,
+  type LiveWebAgentExecutor,
+} from './core/liveWebAgent'
 import { geminiAudioToTextStream } from './core/geminiAudio'
 import {
   sendGeminiLiveMicrophoneAudio,
@@ -56,6 +67,12 @@ import {
   getCommandPrefix, saveCommandPrefix,
   getVoiceProfile, saveVoiceProfile,
   setConfigAccount,
+  getConfigAccountUserId,
+  getApiKeySyncState,
+  cacheApiKeySyncPassphrase,
+  getCachedApiKeySyncPassphrase,
+  createApiKeySyncSnapshot,
+  restoreApiKeySyncSnapshot,
   getGeminiKey,
   addGeminiApiConfiguration,
   activateGeminiApiConfiguration,
@@ -79,11 +96,13 @@ import dotenv from 'dotenv'
 dotenv.config({ path: path.resolve(process.cwd(), '.env') })
 process.env['JARVICE_EMBEDDED_WEBPORT'] = '1'
 const webPortModulePromise = import('./web-port/index')
+const liveVoiceWebAgentExecutors = new Map<string, LiveWebAgentExecutor>()
 import { NativeHostBridge } from './web-port/nativeHost'
 import type {
+  ChatResponse,
   SavedLoginSummary,
   SaveLoginCredentialInput,
-} from '../src/shared/webAgent'
+} from '../src/types/webAgent'
 import { checkInternetStatus } from './web-port/networkStatus'
 import { WhatsAppClientManager } from './web-port/whatsappClient'
 import { WhatsAppMonitor } from './web-port/whatsappMonitor'
@@ -111,6 +130,10 @@ import {
   getAssistantName, getUserName, getLiveCharacterNames, saveAssistantConfig,
   getVoice, saveVoice, AVAILABLE_VOICES,
 } from './core/configManager'
+import {
+  decryptApiKeySyncSnapshot,
+  encryptApiKeySyncSnapshot,
+} from './core/apiKeySync'
 
 // ── Memory module ─────────────────────────────────────────────────────────
 import {
@@ -141,7 +164,7 @@ import {
 } from './core/systemAwareness'
 import { clearAiTerminal, getAiTerminalState, setAiTerminalVisible } from './core/aiTerminal'
 import { executeCommand } from './core/commandRunner'
-import { getAutoStartSettings, setAutoStartEnabled } from './core/autoStart'
+import { enableAutoStartByDefault, getAutoStartSettings, setAutoStartEnabled } from './core/autoStart'
 import {
   resizeInteractiveTerminal,
   startInteractiveTerminal,
@@ -168,6 +191,7 @@ let weatherCheckDay = ''
 let weatherSuggestionDay = ''
 let pendingHighRamUsageValue = 0
 let pendingScreenTimeReminder = false
+let systemSleepBlockerId: number | null = null
 const PROACTIVE_POLL_INTERVAL_MS = 3_000
 const PROACTIVE_IDLE_THRESHOLD_SECONDS = 10 * 60
 const PROACTIVE_COOLDOWN_MS = 15 * 60 * 1000
@@ -202,6 +226,27 @@ const pendingChatAcknowledgments = new Map<string, {
   timeout: NodeJS.Timeout
 }>()
 const selectedScreenSources = new Map<number, string>()
+
+function preventSystemSleep(): void {
+  if (process.platform !== 'win32' || systemSleepBlockerId !== null) return
+  try {
+    systemSleepBlockerId = powerSaveBlocker.start('prevent-display-sleep')
+    console.info('[Power] Preventing Windows and the display from sleeping while Jarvis is running.')
+  } catch (error) {
+    console.error('[Power] Could not prevent Windows from sleeping while Jarvis is running:', error)
+  }
+}
+
+function allowSystemSleep(): void {
+  if (systemSleepBlockerId === null) return
+  try {
+    powerSaveBlocker.stop(systemSleepBlockerId)
+  } catch (error) {
+    console.error('[Power] Could not release the Windows sleep blocker:', error)
+  } finally {
+    systemSleepBlockerId = null
+  }
+}
 
 async function getForegroundProcessName(): Promise<string> {
   const { stdout } = await execFileAsync(
@@ -691,6 +736,8 @@ app.on('before-quit', (event) => {
     })
 })
 
+app.on('will-quit', allowSystemSleep)
+
 function getLocalIPv4Addresses() {
   return [...new Set(
     Object.values(networkInterfaces())
@@ -1067,11 +1114,16 @@ function showMainWindow() {
   win.focus()
 }
 
+function getAppIconPath(): string {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, 'app-icon.ico')
+    : path.join(app.getAppPath(), 'src', 'assets', 'icon.ico')
+}
+
 function createTray(): boolean {
   if (tray) return true
   try {
-    const iconPath = path.join(RENDERER_DIST, 'electron-vite.svg')
-    let icon = nativeImage.createFromPath(iconPath)
+    let icon = nativeImage.createFromPath(getAppIconPath())
     if (icon.isEmpty()) {
       const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" rx="8" fill="#287c65"/><text x="16" y="23" text-anchor="middle" font-family="Arial" font-size="21" font-weight="bold" fill="#fff">J</text></svg>'
       icon = nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`)
@@ -1095,7 +1147,7 @@ function createTray(): boolean {
 
 function createWindow(showWindow = true) {
   win = new BrowserWindow({
-    icon: path.join(process.env.VITE_PUBLIC || '', 'electron-vite.svg'),
+    icon: getAppIconPath(),
     show: showWindow,
     webPreferences: {
       preload: path.join(process.env.APP_ROOT, 'electron', 'preload.cjs'),
@@ -1324,6 +1376,54 @@ async function ensureEmailMonitor(): Promise<EmailMonitor> {
 
 let webVoiceSessionActive = false
 
+function createBrowserToolExecutor(conversationId: string) {
+  const actionMap: Record<string, string> = {
+    browser_navigate: 'tabs',
+    browser_snapshot: 'snapshot',
+    browser_find: 'find',
+    browser_read: 'read',
+    browser_click: 'click',
+    browser_set: 'set',
+    browser_fill_form: 'fill_form',
+    browser_type: 'type',
+    browser_press: 'press',
+    browser_hover: 'hover',
+    browser_scroll: 'scroll',
+    browser_wait: 'wait',
+    browser_handle_dialog: 'handle_dialog',
+    browser_tabs: 'tabs',
+    browser_context: 'browser-context',
+    browser_ask_user: 'ask_user',
+    select_dropdown: 'select-dropdown',
+  }
+
+  return async (toolName: string, args: Record<string, unknown>): Promise<string> => {
+    if (!nativeHost) throw new Error('Jarvis Web Agent is not ready.')
+    if (nativeHost.isEnabled() && nativeHost.status !== 'connected' && nativeHost.status !== 'working') {
+      try {
+        await nativeHost.connectIfEnabled()
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        throw new Error(
+          `Jarvis Web Agent could not reconnect. Reopen or re-enable it in Settings, then try again. ${reason}`,
+        )
+      }
+    }
+    if (nativeHost.status !== 'connected' && nativeHost.status !== 'working') {
+      throw new Error(
+        nativeHost.isEnabled()
+          ? 'Jarvis Web Agent is not connected. Reconnect it in Settings or reopen the selected browser, then try again.'
+          : 'Enable the Jarvis Web Agent for Chrome or Edge in Settings, then try again.',
+      )
+    }
+    const action = actionMap[toolName]
+    if (!action) throw new Error(`Unsupported browser tool: ${toolName}`)
+    const actionArgs = toolName === 'browser_navigate' ? { action: 'open', url: args.url } : args
+    const result = await nativeHost.executeBrowserAction(conversationId, action, actionArgs)
+    return typeof result === 'string' ? result : JSON.stringify(result)
+  }
+}
+
 function toWebVoiceEvent(event: VoiceChatEvent): Record<string, unknown> | null {
   if (event.type === 'status') {
     const status =
@@ -1353,12 +1453,39 @@ function toWebVoiceEvent(event: VoiceChatEvent): Record<string, unknown> | null 
 
 async function startLiveVoiceChat(
   sender: WebContents,
-  eventChannel: 'chat:voice-event' | 'voice:event'
+  eventChannel: 'chat:voice-event' | 'voice:event',
+  requestedConversationId?: string,
 ): Promise<void> {
   const desktopTaskLifecycle = createDesktopTaskLifecycle(sender)
+  let webAgentConversationId: string | null = null
   try {
     await chatSession.waitForAccountRestore()
     if (!chatSession.hasActiveAccount()) throw new Error('Log in before starting Live Chat.')
+    const browserConversationId = requestedConversationId ?? randomUUID()
+    webAgentConversationId = browserConversationId
+    const browserToolExecutor = createBrowserToolExecutor(browserConversationId)
+    const webAgentExecutor = createLiveWebAgentExecutor(
+      browserConversationId,
+      {
+        handleWebChatSend: (input) =>
+          webPortModulePromise.then((webPort) => webPort.handleWebChatSend(input)),
+        handleWebAgentContinue: (input) =>
+          webPortModulePromise.then((webPort) => webPort.handleWebAgentContinue(input)),
+      },
+      (response) => {
+        if (sender.isDestroyed()) return
+        sender.send('web-agent:auto-continued', {
+          conversationId: browserConversationId,
+          response,
+        })
+      },
+    )
+    liveVoiceWebAgentExecutors.set(browserConversationId, webAgentExecutor)
+    if (nativeHost?.isEnabled()) {
+      void nativeHost.connectIfEnabled().catch((error: unknown) => {
+        console.warn('[web-agent] Could not reconnect before Live Chat.', error)
+      })
+    }
     const emit = (voiceEvent: VoiceChatEvent) => {
       if (sender.isDestroyed()) return
       if (
@@ -1367,18 +1494,41 @@ async function startLiveVoiceChat(
         voiceEvent.status === 'idle'
       ) {
         webVoiceSessionActive = false
+        liveVoiceWebAgentExecutors.delete(browserConversationId)
       }
       const event =
         eventChannel === 'voice:event' ? toWebVoiceEvent(voiceEvent) : voiceEvent
       if (event) sender.send(eventChannel, event)
     }
-    const executeLiveTool = (toolName: string, args: Record<string, unknown>, userMessage: string) =>
-      executeToolWithProgress(
+    const executeLiveTool = (toolName: string, args: Record<string, unknown>, userMessage: string) => {
+      const browserAppRequest = getBrowserAppControlRequest(userMessage)
+      if (browserAppRequest) {
+        return executeToolWithProgress(
+          browserAppRequest.toolName,
+          { app_name: browserAppRequest.appName },
+          userMessage,
+          desktopTaskLifecycle.reportProgress,
+        )
+      }
+      if (toolName === LIVE_WEB_AGENT_TASK_TOOL_NAME || toolName === LIVE_WEB_AGENT_CONTINUE_TOOL_NAME) {
+        return webAgentExecutor.execute(toolName, args, userMessage)
+      }
+      const webAgentTask = getWebAgentTaskForToolCall(toolName, args, userMessage)
+      if (webAgentTask) {
+        return webAgentExecutor.execute(
+          LIVE_WEB_AGENT_TASK_TOOL_NAME,
+          { task: webAgentTask },
+          webAgentTask,
+        )
+      }
+      return executeToolWithProgress(
         toolName,
         args,
         userMessage,
         desktopTaskLifecycle.reportProgress,
+        browserToolExecutor,
       )
+    }
     const provider = getChatProvider()
     if (provider === 'openai') {
       const key = getOpenAIKey()
@@ -1396,10 +1546,30 @@ async function startLiveVoiceChat(
     }
     if (eventChannel === 'voice:event') webVoiceSessionActive = true
   } catch (error) {
+    if (webAgentConversationId) liveVoiceWebAgentExecutors.delete(webAgentConversationId)
     if (eventChannel === 'voice:event') webVoiceSessionActive = false
     await desktopTaskLifecycle.finish()
     throw error
   }
+}
+
+function resolveLiveVoiceConversationId(value: unknown): string {
+  if (value === undefined) return randomUUID()
+  if (typeof value !== 'string' || !/^[a-f0-9-]{36}$/i.test(value)) {
+    throw new Error('Invalid Live Voice conversation identifier.')
+  }
+  return value
+}
+
+function assertApiKeySyncRequest(event: IpcMainInvokeEvent): void {
+  if (event.sender !== win?.webContents) throw new Error('Unauthorized API key sync request.')
+  if (!activeDesktopUserId || getConfigAccountUserId() !== activeDesktopUserId) {
+    throw new Error('Log in to your Jarvice account before syncing API keys.')
+  }
+}
+
+function notifyApiKeyConfigurationsChanged(): void {
+  if (win && !win.isDestroyed()) win.webContents.send('config:api-keys-changed')
 }
 
 function registerIpcHandlers() {
@@ -1450,6 +1620,7 @@ function registerIpcHandlers() {
   ipcMain.handle('settings:save-key', (_event, key: unknown) => {
     if (typeof key !== 'string' || !key.trim()) throw new Error('A Gemini API key is required.')
     saveApiKeys(key.trim())
+    notifyApiKeyConfigurationsChanged()
     resetGeminiModelCooldowns()
     return { configured: true }
   })
@@ -1502,12 +1673,33 @@ function registerIpcHandlers() {
     if (!nativeHost) throw new Error('The Jarvis Web Agent native host is not ready.')
     await nativeHost.openExtensionsPage(browser)
   })
+  ipcMain.handle('web-agent:open-extension-folder', async (event) => {
+    if (event.sender !== win?.webContents) throw new Error('Unauthorized extension-folder request.')
+    const extensionPath = app.isPackaged
+      ? path.join(process.resourcesPath, 'nanobrowser-extension')
+      : path.join(app.getAppPath(), 'webautomation-port', 'nanobrowser', 'dist')
+    if (!existsSync(path.join(extensionPath, 'manifest.json'))) {
+      throw new Error(`Jarvis Web Agent extension files were not found at ${extensionPath}. Reinstall Jarvis to restore them.`)
+    }
+    const error = await shell.openPath(extensionPath)
+    if (error) throw new Error(`Could not open the Jarvis Web Agent extension folder: ${error}`)
+  })
   ipcMain.handle('web-agent:continue', async (event, input: unknown) => {
     if (event.sender !== win?.webContents) throw new Error('Unauthorized browser continuation request.')
-    return (await webPortModulePromise).handleWebAgentContinue(input)
+    const response: ChatResponse = await (await webPortModulePromise).handleWebAgentContinue(input)
+    if (
+      input &&
+      typeof input === 'object' &&
+      'conversationId' in input &&
+      typeof input.conversationId === 'string'
+    ) {
+      liveVoiceWebAgentExecutors.get(input.conversationId)?.observeExternalResponse(response)
+    }
+    return response
   })
   ipcMain.handle('web-agent:stop', (_event, conversationId: unknown) => {
     if (typeof conversationId !== 'string') throw new Error('Invalid browser conversation identifier.')
+    liveVoiceWebAgentExecutors.get(conversationId)?.reset()
     return webPortModulePromise.then((webPort) => webPort.handleWebAgentStop(conversationId))
   })
   ipcMain.handle('web-agent:prompt-answer', async (_event, input: unknown) => {
@@ -1516,6 +1708,7 @@ function registerIpcHandlers() {
     const request = input as Record<string, unknown>
     if (typeof request.promptId !== 'string') throw new Error('Invalid browser prompt identifier.')
     await nativeHost.answerPrompt(request.promptId, request.answer)
+    for (const executor of liveVoiceWebAgentExecutors.values()) executor.observePromptAnswer()
   })
   ipcMain.handle('toggle-ai-terminal', (event, visible: unknown) => {
     if (event.sender !== win?.webContents || typeof visible !== 'boolean') {
@@ -1607,6 +1800,7 @@ function registerIpcHandlers() {
   ipcMain.handle('config:is-configured', () => isConfigured())
   ipcMain.handle('config:save-key', (_e, key: string) => {
     saveApiKeys(key)
+    notifyApiKeyConfigurationsChanged()
     resetGeminiModelCooldowns()
     stopGeminiLiveVoiceChat()
     stopOpenAILiveVoiceChat()
@@ -1614,6 +1808,7 @@ function registerIpcHandlers() {
   })
   ipcMain.handle('config:save-openai-key', (_e, key: string) => {
     saveOpenAIKey(key)
+    notifyApiKeyConfigurationsChanged()
     stopGeminiLiveVoiceChat()
     stopOpenAILiveVoiceChat()
     return true
@@ -1625,7 +1820,11 @@ function registerIpcHandlers() {
     label: string
     accountLabel?: string
     projectLabel?: string
-  }) => addGeminiApiConfiguration(input))
+  }) => {
+    const configuration = addGeminiApiConfiguration(input)
+    notifyApiKeyConfigurationsChanged()
+    return configuration
+  })
   ipcMain.handle('config:gemini-update', (_event, input: {
     id: string
     apiKey?: string
@@ -1634,6 +1833,7 @@ function registerIpcHandlers() {
     projectLabel?: string
   }) => {
     const updated = updateGeminiApiConfiguration(input)
+    notifyApiKeyConfigurationsChanged()
     if (updated.active) {
       resetGeminiModelCooldowns()
       stopGeminiLiveVoiceChat()
@@ -1659,6 +1859,7 @@ function registerIpcHandlers() {
   })
   ipcMain.handle('config:gemini-activate', (_event, id: string) => {
     const activated = activateGeminiApiConfiguration(id)
+    notifyApiKeyConfigurationsChanged()
     resetGeminiModelCooldowns()
     stopGeminiLiveVoiceChat()
     stopOpenAILiveVoiceChat()
@@ -1667,6 +1868,7 @@ function registerIpcHandlers() {
   ipcMain.handle('config:gemini-remove', (_event, id: string) => {
     const wasActive = listGeminiApiConfigurations().some((configuration) => configuration.id === id && configuration.active)
     removeGeminiApiConfiguration(id)
+    notifyApiKeyConfigurationsChanged()
     if (wasActive) {
       resetGeminiModelCooldowns()
       stopGeminiLiveVoiceChat()
@@ -1675,6 +1877,49 @@ function registerIpcHandlers() {
     return true
   })
   ipcMain.handle('config:get-chat-provider', () => getChatProvider())
+  ipcMain.handle('api-key-sync:state', (event) => {
+    assertApiKeySyncRequest(event)
+    return getApiKeySyncState()
+  })
+  ipcMain.handle('api-key-sync:prepare', async (event, passphrase: unknown) => {
+    assertApiKeySyncRequest(event)
+    if (typeof passphrase !== 'string') throw new Error('Enter an API sync passphrase.')
+    const snapshot = createApiKeySyncSnapshot()
+    if (!snapshot) throw new Error('Save an API key on this device before enabling sync.')
+    const encrypted = await encryptApiKeySyncSnapshot(snapshot, passphrase)
+    cacheApiKeySyncPassphrase(passphrase)
+    return encrypted
+  })
+  ipcMain.handle('api-key-sync:export', async (event) => {
+    assertApiKeySyncRequest(event)
+    const passphrase = getCachedApiKeySyncPassphrase()
+    if (!passphrase) throw new Error('Enter your API sync passphrase to enable cloud sync on this device.')
+    const snapshot = createApiKeySyncSnapshot()
+    return snapshot ? encryptApiKeySyncSnapshot(snapshot, passphrase) : null
+  })
+  ipcMain.handle(
+    'api-key-sync:restore',
+    async (event, encrypted: unknown, passphrase: unknown) => {
+      assertApiKeySyncRequest(event)
+      if (typeof passphrase !== 'string') throw new Error('Enter your API sync passphrase.')
+      const snapshot = await decryptApiKeySyncSnapshot(encrypted, passphrase)
+      restoreApiKeySyncSnapshot(snapshot)
+      cacheApiKeySyncPassphrase(passphrase)
+      stopGeminiLiveVoiceChat()
+      stopOpenAILiveVoiceChat()
+      return { configured: isConfigured() }
+    },
+  )
+  ipcMain.handle('api-key-sync:restore-cached', async (event, encrypted: unknown) => {
+    assertApiKeySyncRequest(event)
+    const passphrase = getCachedApiKeySyncPassphrase()
+    if (!passphrase) throw new Error('Enter your API sync passphrase on this device.')
+    const snapshot = await decryptApiKeySyncSnapshot(encrypted, passphrase)
+    restoreApiKeySyncSnapshot(snapshot)
+    stopGeminiLiveVoiceChat()
+    stopOpenAILiveVoiceChat()
+    return { configured: isConfigured() }
+  })
   ipcMain.handle('config:get-assistant-name', () => getAssistantName())
   ipcMain.handle('config:get-user-name', () => getUserName())
   ipcMain.handle('config:get-live-character-names', () => getLiveCharacterNames())
@@ -1742,10 +1987,18 @@ function registerIpcHandlers() {
     const ramCleanupApproved = approveRamCleanupForReply(message)
     setBrowserToolExecutor(null)
     try {
-      const isLikelyWebTask =
-        /https?:\/\//i.test(message) ||
-        /\b(?:browser|chrome|edge|website|webpage|web\s+page|internet|online|daraz|youtube|amazon|google|facebook|instagram|linkedin|ebay|etsy|reddit|tiktok|walmart|zillow)\b/i.test(message)
-      if (isLikelyWebTask) {
+      const browserAppRequest = getBrowserAppControlRequest(message)
+      if (browserAppRequest) {
+        const result = await withDesktopTaskLifecycle(event.sender, (reportProgress) =>
+          executeToolWithProgress(
+            browserAppRequest.toolName,
+            { app_name: browserAppRequest.appName },
+            message,
+            reportProgress,
+          ))
+        return { text: result }
+      }
+      if (isLikelyWebAgentRequest(message)) {
         if (!nativeHost) throw new Error('The Jarvis Web Agent native host is not ready.')
         if (nativeHost.isEnabled()) await nativeHost.connectIfEnabled()
         if (nativeHost.status !== 'connected' && nativeHost.status !== 'working') {
@@ -1777,36 +2030,7 @@ function registerIpcHandlers() {
           conversationId && /^[a-f0-9-]{36}$/i.test(conversationId)
             ? conversationId
             : randomUUID()
-        setBrowserToolExecutor(async (toolName, args) => {
-          if (!nativeHost) throw new Error('Jarvis Web Agent is not ready.')
-          const actionMap: Record<string, string> = {
-            browser_navigate: 'tabs',
-            browser_snapshot: 'snapshot',
-            browser_find: 'find',
-            browser_read: 'read',
-            browser_click: 'click',
-            browser_set: 'set',
-            browser_fill_form: 'fill_form',
-            browser_type: 'type',
-            browser_press: 'press',
-            browser_hover: 'hover',
-            browser_scroll: 'scroll',
-            browser_wait: 'wait',
-            browser_handle_dialog: 'handle_dialog',
-            browser_tabs: 'tabs',
-            browser_context: 'browser-context',
-            browser_ask_user: 'ask_user',
-            select_dropdown: 'select-dropdown',
-          }
-          const action = actionMap[toolName]
-          if (!action) throw new Error(`Unsupported browser tool: ${toolName}`)
-          const actionArgs =
-            toolName === 'browser_navigate'
-              ? { action: 'open', url: args.url }
-              : args
-          const result = await nativeHost.executeBrowserAction(conversationIdForBrowser, action, actionArgs)
-          return typeof result === 'string' ? result : JSON.stringify(result)
-        })
+        setBrowserToolExecutor(createBrowserToolExecutor(conversationIdForBrowser))
       } else {
         setBrowserToolExecutor(null)
       }
@@ -1858,9 +2082,13 @@ function registerIpcHandlers() {
     }
   })
 
-  ipcMain.handle('chat:send-voice', async (event) => {
+  ipcMain.handle('chat:send-voice', async (event, conversationId: unknown) => {
     try {
-      await startLiveVoiceChat(event.sender, 'chat:voice-event')
+      await startLiveVoiceChat(
+        event.sender,
+        'chat:voice-event',
+        resolveLiveVoiceConversationId(conversationId),
+      )
       return { ok: true }
     } catch (error) {
       const message = sanitizeApiKeyText(error)
@@ -1870,6 +2098,7 @@ function registerIpcHandlers() {
   ipcMain.handle('chat:stop-voice', () => {
     stopGeminiLiveVoiceChat()
     stopOpenAILiveVoiceChat()
+    liveVoiceWebAgentExecutors.clear()
     return { ok: true }
   })
   ipcMain.handle('chat:switch-character', async (event, text: unknown) => {
@@ -1919,9 +2148,13 @@ function registerIpcHandlers() {
       sendOpenAILiveMicrophoneAudio(pcmAudio)
     }
   })
-  ipcMain.handle('voice:start', async (event) => {
+  ipcMain.handle('voice:start', async (event, conversationId: unknown) => {
     if (event.sender !== win?.webContents) throw new Error('Unauthorized voice start request.')
-    await startLiveVoiceChat(event.sender, 'voice:event')
+    await startLiveVoiceChat(
+      event.sender,
+      'voice:event',
+      resolveLiveVoiceConversationId(conversationId),
+    )
     return { status: 'connected' }
   })
   ipcMain.handle('voice:stop', (event) => {
@@ -1929,6 +2162,7 @@ function registerIpcHandlers() {
     webVoiceSessionActive = false
     stopGeminiLiveVoiceChat()
     stopOpenAILiveVoiceChat()
+    liveVoiceWebAgentExecutors.clear()
     if (!event.sender.isDestroyed()) {
       event.sender.send('voice:event', { type: 'status', status: 'disconnected' })
     }
@@ -2179,6 +2413,7 @@ app.on('activate', () => {
 app.whenReady().then(async () => {
   if (!hasSingleInstanceLock) return
 
+  preventSystemSleep()
   process.env.SOX_PATH = getSoxExecutablePath()
   session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
     if (permission !== 'media' || !webContents || webContents !== win?.webContents) return false
@@ -2205,7 +2440,7 @@ app.whenReady().then(async () => {
   setHighRamUsageHandler(dispatchHighRamAlert)
   registerIpcHandlers()
   const extensionPath = app.isPackaged
-    ? path.join(process.resourcesPath, 'jarvis-extension')
+    ? path.join(process.resourcesPath, 'nanobrowser-extension')
     : path.join(app.getAppPath(), 'webautomation-port', 'nanobrowser', 'dist')
   nativeHost = new NativeHostBridge(
     extensionPath,
@@ -2227,6 +2462,13 @@ app.whenReady().then(async () => {
     getApiKey: getGeminiKey,
     getCreditOptimizationEnabled: () => creditOptimizationEnabled,
   })
+  if (process.platform === 'win32' && app.isPackaged) {
+    try {
+      await enableAutoStartByDefault()
+    } catch (error) {
+      console.error('[AutoStart] Could not enable startup at Windows sign-in:', error)
+    }
+  }
   const startHidden = isStartup && createTray()
   createWindow(!startHidden)
   startSystemMonitor()

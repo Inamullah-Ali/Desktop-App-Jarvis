@@ -24,11 +24,15 @@
     },
     {
       "from": "webautomation-port/nanobrowser/dist",
-      "to": "jarvis-extension"
+      "to": "nanobrowser-extension"
     },
     {
       "from": "electron/skills",
       "to": "skills"
+    },
+    {
+      "from": "src/assets/icon.ico",
+      "to": "app-icon.ico"
     }
   ],
   "mac": {
@@ -38,6 +42,7 @@
     "artifactName": "${productName}-Mac-${version}-Installer.${ext}"
   },
   "win": {
+    "icon": "src/assets/icon.ico",
     "requestedExecutionLevel": "requireAdministrator",
     "target": [
       {
@@ -57,6 +62,10 @@
     ]
   },
   "nsis": {
+    "include": "build/installer.nsh",
+    "installerIcon": "src/assets/icon.ico",
+    "uninstallerIcon": "src/assets/icon.ico",
+    "installerHeaderIcon": "src/assets/icon.ico",
     "oneClick": false,
     "perMachine": false,
     "allowToChangeInstallationDirectory": true,

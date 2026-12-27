@@ -7,6 +7,13 @@ import { isIP } from 'node:net'
 import { BrowserWindow, shell } from 'electron'
 import { notifyDesktopDownload, type DesktopDownloadProgress } from '../core/pushNotifications'
 import { getDenoExecutablePath, getFfmpegExecutablePath, getYtDlpExecutablePath } from '../core/pathManager'
+import {
+  decodeHtmlEntities,
+  hasRouteDistance,
+  parseDuckDuckGoResults,
+  parsePlaceDistanceQuery,
+  type SearchResult,
+} from '../search/searchResults'
 import { chromuxAutomation } from './chromux'
 
 declare global {
@@ -179,10 +186,6 @@ function httpGetBuffer(
   })
 }
 
-function decodeHtmlEntities(str: string): string {
-  return str.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&apos;/g, "'").replace(/&nbsp;/g, ' ').replace(/&#(\d+);/g, (_, num) => String.fromCharCode(parseInt(num, 10))).replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
-}
-
 // ══════════════════════════════════════════════════════════════════════════
 // TOOL 1: get_news
 // ══════════════════════════════════════════════════════════════════════════
@@ -267,15 +270,107 @@ export const GOOGLE_SEARCH_TOOL = {
   parameters: { type: 'OBJECT', properties: { query: { type: 'STRING' }, count: { type: 'NUMBER' } }, required: ['query'] },
 }
 
+export const DISTANCE_SEARCH_TOOL = {
+  name: 'distance_search',
+  description: 'Find the driving distance and travel time between two places using Google Maps. Use for place-to-place distance or route questions; do not estimate if Maps cannot resolve the route.',
+  parameters: {
+    type: 'OBJECT',
+    properties: {
+      origin: { type: 'STRING', description: 'Starting place or address.' },
+      destination: { type: 'STRING', description: 'Destination place or address.' },
+      travel_mode: {
+        type: 'STRING',
+        enum: ['driving', 'walking', 'bicycling', 'transit'],
+        description: 'Route mode; defaults to driving.',
+      },
+    },
+    required: ['origin', 'destination'],
+  },
+}
+
+type DistanceTravelMode = 'driving' | 'walking' | 'bicycling' | 'transit'
+const DISTANCE_SEARCH_SESSION = 'jarvis-distance-search'
+
+function isDistanceTravelMode(value: unknown): value is DistanceTravelMode {
+  return value === 'driving' || value === 'walking' || value === 'bicycling' || value === 'transit'
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function getChromuxSnapshot(result: string): { snapshot: string; error?: string } {
+  try {
+    const parsed: unknown = JSON.parse(result)
+    if (isObjectRecord(parsed)) {
+      const response = parsed
+      const snapshot = typeof response.snapshot === 'string' ? response.snapshot : result
+      if (response.status === 'page_error') {
+        return {
+          snapshot,
+          error: typeof response.error === 'string' ? response.error : 'Google Maps reported a page error.',
+        }
+      }
+      return { snapshot }
+    }
+  } catch {
+    // Accessibility snapshots are plain text unless Chromux reports a page error.
+  }
+  return { snapshot: result }
+}
+
+export async function distanceSearch(args: Record<string, unknown>): Promise<string> {
+  const origin = typeof args.origin === 'string' ? args.origin.trim() : ''
+  const destination = typeof args.destination === 'string' ? args.destination.trim() : ''
+  const requestedMode = args.travel_mode
+  if (!origin || !destination) throw new Error('Both origin and destination are required for a route lookup.')
+  if (origin.length > 300 || destination.length > 300) {
+    throw new Error('Place names must be 300 characters or fewer.')
+  }
+  if (requestedMode !== undefined && !isDistanceTravelMode(requestedMode)) {
+    throw new Error('travel_mode must be driving, walking, bicycling, or transit.')
+  }
+  const travelMode: DistanceTravelMode = requestedMode === undefined ? 'driving' : requestedMode
+
+  const url = new URL('https://www.google.com/maps/dir/')
+  url.searchParams.set('api', '1')
+  url.searchParams.set('origin', origin)
+  url.searchParams.set('destination', destination)
+  url.searchParams.set('travelmode', travelMode)
+
+  let snapshot = ''
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const output = await chromuxAutomation({
+      action: attempt === 0 ? 'open' : 'snapshot',
+      profile: 'jarvice',
+      session: DISTANCE_SEARCH_SESSION,
+      ...(attempt === 0 ? { url: url.toString() } : {}),
+    })
+    const parsed = getChromuxSnapshot(output)
+    if (parsed.error) return `Google Maps could not load the route: ${parsed.error}`
+    snapshot = parsed.snapshot
+    if (hasRouteDistance(snapshot)) break
+    if (attempt < 5) await new Promise((resolve) => setTimeout(resolve, 1500))
+  }
+
+  if (!hasRouteDistance(snapshot)) {
+    return `Google Maps did not show a readable ${travelMode} route distance for "${origin}" to "${destination}". Do not guess the distance. Check whether either place name needs clarification. Page content:\n${snapshot.slice(0, 12_000)}`
+  }
+  return `Google Maps ${travelMode} directions for "${origin}" to "${destination}":\n${snapshot.slice(0, 12_000)}`
+}
+
 export async function googleSearch(args: Record<string, any>): Promise<string> {
   const query = String(args?.query || '').trim()
   if (!query) return 'No search query provided.'
+  const distanceQuery = parsePlaceDistanceQuery(query)
+  if (distanceQuery) return distanceSearch(distanceQuery)
   const count = Math.min(15, Math.max(1, Number(args?.count || 8)))
   const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}&hl=en&gl=pk&num=${count + 5}`
+  let googleError = 'Google returned no readable search results.'
   try {
     await openUrlInChrome(searchUrl)
     const html = await httpGet(searchUrl, 15000)
-    const results: Array<{ title: string; url: string }> = []
+    const results: SearchResult[] = []
     const headingPattern = /<h3\b[^>]*>([\s\S]*?)<\/h3>/gi
     let heading: RegExpExecArray | null
     while ((heading = headingPattern.exec(html)) !== null && results.length < count) {
@@ -301,15 +396,33 @@ export async function googleSearch(args: Record<string, any>): Promise<string> {
       if (!results.some((result) => result.url === url)) results.push({ title, url })
     }
 
-    if (results.length === 0) {
-      return `Opened Google search for "${query}" in Chrome, but could not read the results.`
-    }
-    return `Results for "${query}":\n` + results.map((result, index) => `\n${index + 1}. ${result.title}\n   ${result.url}`).join('')
+    if (results.length > 0) return formatSearchResults(query, results)
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
     console.error('[googleSearch] Search failed:', error)
-    return `Search failed: ${message}`
+    googleError = error instanceof Error ? error.message : String(error)
   }
+
+  try {
+    const fallbackUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`
+    const html = await httpGet(fallbackUrl, 15000, {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+    })
+    const results = parseDuckDuckGoResults(html, count)
+    if (results.length > 0) return formatSearchResults(query, results)
+    return `Search returned no readable results. Google: ${googleError}; DuckDuckGo returned no results.`
+  } catch (error) {
+    const fallbackError = error instanceof Error ? error.message : String(error)
+    console.error('[googleSearch] DuckDuckGo fallback failed:', error)
+    return `Search failed. Google: ${googleError}; DuckDuckGo: ${fallbackError}`
+  }
+}
+
+function formatSearchResults(query: string, results: SearchResult[]): string {
+  return `Results for "${query}":\n` + results
+    .map((result, index) =>
+      `\n${index + 1}. ${result.title}\n   ${result.url}${result.snippet ? `\n   ${result.snippet}` : ''}`
+    )
+    .join('')
 }
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -317,7 +430,7 @@ export async function googleSearch(args: Record<string, any>): Promise<string> {
 // ══════════════════════════════════════════════════════════════════════════
 export const IMAGE_SEARCH_TOOL = {
   name: 'image_search',
-  description: 'Searches Bing Images and returns FULL-RESOLUTION image URLs.',
+  description: 'Use only to find and download images when download is true. For browsing/searching images, use the Jarvis Web Agent.',
   parameters: { type: 'OBJECT', properties: { query: { type: 'STRING' }, count: { type: 'NUMBER' }, download: { type: 'BOOLEAN' }, filename: { type: 'STRING' } }, required: ['query'] },
 }
 
@@ -369,7 +482,7 @@ export async function imageSearch(args: Record<string, any>): Promise<string> {
 // ══════════════════════════════════════════════════════════════════════════
 export const YOUTUBE_SEARCH_TOOL = {
   name: 'youtube_search',
-  description: "Opens ordinary YouTube searches in the user's regular Chrome profile. If playVideo is true, it opens the first result; if download is true, yt-dlp downloads it.",
+  description: 'Use only to download YouTube media. For YouTube searches or playback, use the Jarvis Web Agent.',
   parameters: {
     type: 'OBJECT',
     properties: {

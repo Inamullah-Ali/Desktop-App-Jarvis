@@ -4,7 +4,7 @@ import { HashRouter } from 'react-router-dom'
 import App from './App.tsx'
 import { ThemeProvider } from './components/theme-provider'
 import './index.css'
-import './renderer/src/assets/main.css'
+import './assets/main.css'
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

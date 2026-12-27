@@ -58,6 +58,7 @@ import { createHash } from 'node:crypto'
 import { collection, doc, setDoc, getDocs, query, where, writeBatch } from 'firebase/firestore'
 import { db } from './firebase'
 import { notifyDesktopTask } from './pushNotifications'
+import { historyForCurrentRequest } from './conversationContext'
 
 export interface ChatMessage {
   role: 'user' | 'assistant'
@@ -341,15 +342,17 @@ export async function executeToolWithProgress(
   args: Record<string, unknown>,
   userMessage: string,
   onDesktopTaskProgress?: (progress: DesktopTaskProgress) => void | Promise<void>,
+  scopedBrowserToolExecutor?: BrowserToolExecutor,
 ): Promise<string> {
   if (BROWSER_TOOL_NAMES.has(toolName)) {
-    if (!browserToolExecutor) throw new Error('Jarvis Web Agent is not connected.')
+    const executor = scopedBrowserToolExecutor ?? browserToolExecutor
+    if (!executor) throw new Error('Jarvis Web Agent is not connected.')
     await onDesktopTaskProgress?.({
       status: 'running',
       toolName,
       message: `Browser action: ${toolName}`,
     })
-    const result = await browserToolExecutor(toolName, args)
+    const result = await executor(toolName, args)
     await onDesktopTaskProgress?.({ status: 'step', toolName, message: result })
     return result
   }
@@ -761,7 +764,7 @@ class ChatSession {
     })
 
     const systemPrompt = buildSystemPrompt()
-    const conversationContext = this.buildConversationContext()
+    const conversationContext = this.buildConversationContext(msg)
     if (visionImage) {
       const currentUserTurn = conversationContext[conversationContext.length - 1]
       if (currentUserTurn?.role !== 'user' || !Array.isArray(currentUserTurn.parts)) {
@@ -1043,7 +1046,7 @@ class ChatSession {
     })
 
     const systemPrompt = buildSystemPrompt()
-    const conversationContext = this.buildConversationContext()
+    const conversationContext = this.buildConversationContext(msg)
     const geminiKey = getGeminiKey()
     const openaiKey = getOpenAIKey()
     const chatProvider = getChatProvider()
@@ -1249,9 +1252,9 @@ class ChatSession {
   }
 
   // ── Build conversation context ──────────────────────────────────────────
-  private buildConversationContext(): any[] {
+  private buildConversationContext(currentMessage: string): any[] {
     const contents: any[] = []
-    for (const m of this.history) {
+    for (const m of historyForCurrentRequest(this.history, currentMessage)) {
       contents.push({
         role: m.role === 'user' ? 'user' : 'model',
         parts: [{ text: m.content }],

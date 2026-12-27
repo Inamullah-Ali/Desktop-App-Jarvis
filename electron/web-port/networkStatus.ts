@@ -1,6 +1,6 @@
 import { net } from 'electron'
 import { networkStats } from 'systeminformation'
-import type { InternetStatus } from '../../src/shared/internet'
+import type { InternetStatus } from '../../src/types/internet'
 
 const CONNECTIVITY_URL = 'https://www.google.com/generate_204'
 const CONNECTIVITY_REFRESH_INTERVAL_MS = 15_000

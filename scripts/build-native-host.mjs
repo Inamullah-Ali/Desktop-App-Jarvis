@@ -44,7 +44,7 @@ const temporaryDirectory = await mkdtemp(join(tmpdir(), 'jarvis-native-host-'))
 
 try {
   const object = join(temporaryDirectory, 'native-host.obj')
-  const command = `call "${vcvars}" >nul && cl.exe /nologo /O2 /W4 /D_CRT_SECURE_NO_WARNINGS /Fo:"${object}" "${source}" /link /SUBSYSTEM:CONSOLE /OUT:"${output}"`
+  const command = `call "${vcvars}" >nul && cl.exe /nologo /O2 /W4 /D_CRT_SECURE_NO_WARNINGS /Fo:"${object}" "${source}" /link ws2_32.lib advapi32.lib /SUBSYSTEM:CONSOLE /OUT:"${output}"`
   execSync(command, { stdio: 'inherit', shell: process.env['ComSpec'] ?? 'cmd.exe' })
   const pendingBuild = `${currentBuild}.${process.pid}.tmp`
   await writeFile(pendingBuild, JSON.stringify({ file: outputName }), 'utf8')

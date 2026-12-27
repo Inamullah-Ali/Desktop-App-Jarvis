@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { app, safeStorage } from 'electron'
-import type { EmailMonitorNotification, EmailMonitorState } from '../../src/shared/emailMonitor'
+import type { EmailMonitorNotification, EmailMonitorState } from '../../src/types/emailMonitor'
 import type { UnreadEmail } from './gmailTools'
 
 const STATE_FILE = 'email-monitor.bin'
