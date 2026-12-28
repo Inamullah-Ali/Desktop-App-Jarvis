@@ -1,10 +1,10 @@
 import WebSocket from 'ws'
-import { ALL_TOOLS } from '../actions'
-import { isWebAgentRoutedToolName, LIVE_WEB_AGENT_TOOLS } from './liveWebAgent'
+import { GEMINI_LIVE_TOOLS } from '../actions'
 import { chatSession } from './chatSession'
 import { formatCompleteMemoryForPrompt, loadMemory } from '../memory/memoryManager'
 import { buildSystemPrompt } from './promptBuilder'
 import type { VoiceChatEvent } from './geminiLive'
+import { getAgentMouseFunctionDeclarations } from '../../src/main/mcpClient'
 
 type VisionSource = 'screen'
 type VisionResult = { frames: string[] } | { error: string }
@@ -58,14 +58,8 @@ function toOpenAISchema(value: unknown): unknown {
 
 function getToolDefinitions(): Record<string, unknown>[] {
   return [
-    ...ALL_TOOLS.filter(
-      (tool) =>
-        !isWebAgentRoutedToolName(tool.name) &&
-        tool.name !== 'inspect_screen' &&
-        tool.name !== 'export_daraz_orders_to_excel' &&
-        tool.name !== 'export_visible_web_data_to_excel',
-    ),
-    ...LIVE_WEB_AGENT_TOOLS,
+    ...GEMINI_LIVE_TOOLS,
+    ...getAgentMouseFunctionDeclarations(),
     ...LIVE_VISION_TOOLS,
   ].map((tool) => ({
     type: 'function',
@@ -91,7 +85,9 @@ function getLiveInstructions(): string {
       : '\n\nNo saved Brain facts or prior chat history were found for this account.')
     + '\n\nYou are in a live voice conversation. Keep spoken answers concise. Use available tools for desktop tasks. '
     + 'Only inspect the screen when the user asks or it is needed, and only if screen sharing is enabled.'
-    + '\n\nWEB AGENT: For every request involving a website, browser page, account, order, browser tab, or web data, you MUST call web_agent_task with the complete original request. This runs the same step-by-step Web Agent used by Text Chat. Do not use desktop tools for website tasks. After a manual browser handoff, never ask the user to speak a password or one-time code; ask them to enter it directly in the browser or secure Jarvis card, then call web_agent_continue after they say it is done. Use the on-screen Jarvis prompt for approvals and never approve on the user\'s behalf.'
+    + '\n\nJarvis starts AgentMouse once at app startup with pointer_open({allowInput: true}); do not call it per task.'
+    + '\nFor simple app-open-and-type tasks, make one pointer_batch call with launchTarget and all actions in steps (for example launchTarget="Notepad", steps=[{action:"type",text:"Hello"}], screenshotAfter=false). Jarvis prepares the app target internally; do not call pointer_app or pointer_observe separately for this simple flow.'
+    + '\nBatch related UI actions, avoid observing after every action, and complete simple UI tasks within at most 3 model rounds. If still incomplete, stop and report it. Use only AgentMouse pointer_* tools for desktop/browser UI; never use shell commands, legacy UI tools, or a browser extension.'
 }
 
 class OpenAILiveVoiceChat {

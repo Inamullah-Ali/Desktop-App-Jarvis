@@ -2,6 +2,7 @@ import { nowMillis, toFirestoreTimestamp, toMillis } from '../../lib/date'
 import axios from 'axios'
 import { geminiJson, geminiText, FAST } from './gemini'
 import { buildSystemPrompt } from './promptBuilder'
+import { getMaxChatRounds, isSimpleLaunchAndTypeTask } from './chatTaskPolicy'
 import {
   updateMemory,
   loadChatHistory,
@@ -13,9 +14,13 @@ import {
   mergeStoredChatHistory,
   type StoredChatMessage,
 } from '../memory/memoryManager'
-import { TEXT_CHAT_TOOLS, executeTool } from '../actions'
+import { LEGACY_DESKTOP_AUTOMATION_TOOLS, TEXT_CHAT_TOOLS, executeTool } from '../actions'
 import {
-  DEFAULT_GEMINI_MODEL,
+  callAgentMouseTool,
+  getAgentMouseFunctionDeclarations,
+  isAgentMouseTool,
+} from '../../src/main/mcpClient'
+import {
   getChatProvider,
   getGeminiKey,
   getLiveCharacterNames,
@@ -23,38 +28,9 @@ import {
   getUserName,
   sanitizeApiKeyText,
 } from './configManager'
+import { GEMINI_CHAT_FALLBACK_MODELS } from './modelCatalog'
 
-type BrowserToolExecutor = (
-  toolName: string,
-  args: Record<string, unknown>,
-) => Promise<string>
-
-let browserToolExecutor: BrowserToolExecutor | null = null
-
-export function setBrowserToolExecutor(executor: BrowserToolExecutor | null): void {
-  browserToolExecutor = executor
-}
-
-const BROWSER_TOOL_NAMES = new Set([
-  'browser_navigate',
-  'browser_snapshot',
-  'browser_find',
-  'browser_read',
-  'browser_click',
-  'browser_set',
-  'browser_fill_form',
-  'browser_type',
-  'browser_press',
-  'browser_hover',
-  'browser_scroll',
-  'browser_wait',
-  'browser_handle_dialog',
-  'browser_tabs',
-  'browser_context',
-  'browser_ask_user',
-  'select_dropdown',
-])
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { collection, doc, setDoc, getDocs, query, where, writeBatch } from 'firebase/firestore'
 import { db } from './firebase'
 import { notifyDesktopTask } from './pushNotifications'
@@ -125,6 +101,11 @@ const OPENAI_CHAT_MODEL = 'gpt-4o-mini'
 
 interface OpenAIChatMessage {
   content: string | null
+  usage?: {
+    prompt_tokens?: number
+    completion_tokens?: number
+    total_tokens?: number
+  }
   tool_calls?: Array<{
     id: string
     function: { name: string; arguments: string }
@@ -140,9 +121,78 @@ interface GeminiContextMessage {
 }
 
 type OpenAIRequestMessage = Record<string, unknown>
+type ChatProviderName = 'gemini' | 'openai'
+
+interface ChatTaskMetrics {
+  taskId: string
+  provider: ChatProviderName
+  maxRounds: number
+  modelRounds: number
+  toolCalls: number
+  inputTokens: number
+  outputTokens: number
+  totalTokens: number
+  usageResponses: number
+  models: Set<string>
+}
+
 type OpenAIContentPart =
   | { type: 'text'; text: string }
   | { type: 'image_url'; image_url: { url: string } }
+
+function createChatTaskMetrics(provider: ChatProviderName, message: string): ChatTaskMetrics {
+  return {
+    taskId: randomUUID(),
+    provider,
+    maxRounds: getMaxChatRounds(message),
+    modelRounds: 0,
+    toolCalls: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    usageResponses: 0,
+    models: new Set(),
+  }
+}
+
+function recordTaskUsage(
+  metrics: ChatTaskMetrics,
+  model: string,
+  usage: {
+    inputTokens?: number
+    outputTokens?: number
+    totalTokens?: number
+  } | undefined,
+): void {
+  metrics.modelRounds++
+  metrics.models.add(model)
+  if (!usage) return
+
+  const input = usage.inputTokens
+  const output = usage.outputTokens
+  const total = usage.totalTokens
+  if (typeof input !== 'number' && typeof output !== 'number' && typeof total !== 'number') return
+
+  metrics.usageResponses++
+  if (typeof input === 'number') metrics.inputTokens += input
+  if (typeof output === 'number') metrics.outputTokens += output
+  metrics.totalTokens += typeof total === 'number'
+    ? total
+    : (typeof input === 'number' ? input : 0) + (typeof output === 'number' ? output : 0)
+}
+
+function logChatTaskMetrics(metrics: ChatTaskMetrics): void {
+  console.info('[ChatSession] Task usage:', JSON.stringify({
+    taskId: metrics.taskId,
+    provider: metrics.provider,
+    models: [...metrics.models],
+    modelRounds: metrics.modelRounds,
+    toolCalls: metrics.toolCalls,
+    inputTokens: metrics.usageResponses ? metrics.inputTokens : null,
+    outputTokens: metrics.usageResponses ? metrics.outputTokens : null,
+    totalTokens: metrics.usageResponses ? metrics.totalTokens : null,
+  }))
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -162,7 +212,7 @@ function toOpenAISchema(schema: unknown): unknown {
 }
 
 function toOpenAITools(): OpenAIRequestMessage[] {
-  return TEXT_CHAT_TOOLS.map((tool) => ({
+  const applicationTools = TEXT_CHAT_TOOLS.map((tool) => ({
     type: 'function',
     function: {
       name: tool.name,
@@ -170,6 +220,15 @@ function toOpenAITools(): OpenAIRequestMessage[] {
       parameters: toOpenAISchema(tool.parameters),
     },
   }))
+  const agentMouseTools = getAgentMouseFunctionDeclarations().map((tool) => ({
+    type: 'function',
+    function: {
+      name: tool.name,
+      description: tool.description,
+      parameters: toOpenAISchema(tool.parameters),
+    },
+  }))
+  return [...applicationTools, ...agentMouseTools]
 }
 
 function toOpenAIMessages(contents: GeminiContextMessage[]): OpenAIRequestMessage[] {
@@ -209,7 +268,10 @@ async function requestOpenAIChat(
   if (options.jsonMode) payload.response_format = { type: 'json_object' }
 
   try {
-    const response = await axios.post<{ choices?: Array<{ message?: OpenAIChatMessage }> }>(
+    const response = await axios.post<{
+      choices?: Array<{ message?: OpenAIChatMessage }>
+      usage?: OpenAIChatMessage['usage']
+    }>(
       'https://api.openai.com/v1/chat/completions',
       payload,
       {
@@ -219,7 +281,7 @@ async function requestOpenAIChat(
     )
     const message = response.data?.choices?.[0]?.message
     if (!message) throw new Error('OpenAI returned an empty chat response.')
-    return message
+    return { ...message, usage: response.data.usage }
   } catch (error: unknown) {
     const apiMessage = axios.isAxiosError(error) && isRecord(error.response?.data)
       && isRecord(error.response.data.error)
@@ -238,6 +300,7 @@ async function runOpenAIChat(
   conversationContext: GeminiContextMessage[],
   userMessage: string,
   toolResultCache: Map<string, string>,
+  metrics: ChatTaskMetrics,
   onDesktopTaskProgress?: (progress: DesktopTaskProgress) => void | Promise<void>,
   onToolRequest?: (toolName: string) => void | Promise<void>,
   isActive: () => boolean = () => true,
@@ -249,12 +312,23 @@ async function runOpenAIChat(
   const tools = toOpenAITools()
   const toolsUsed: string[] = []
 
-  for (let round = 0; round < 5; round++) {
+  for (let round = 1; round <= metrics.maxRounds; round++) {
     if (!isActive()) return { text: 'Account changed; the chat response was discarded.', toolsUsed }
     const response = await requestOpenAIChat(apiKey, messages, { tools })
+    recordTaskUsage(metrics, OPENAI_CHAT_MODEL, {
+      inputTokens: response.usage?.prompt_tokens,
+      outputTokens: response.usage?.completion_tokens,
+      totalTokens: response.usage?.total_tokens,
+    })
     const toolCalls = response.tool_calls || []
     if (toolCalls.length === 0) {
       return { text: typeof response.content === 'string' ? response.content.trim() : '', toolsUsed }
+    }
+    if (round === metrics.maxRounds) {
+      return {
+        text: `Stopped after ${metrics.maxRounds} model rounds to avoid excessive calls. The task is incomplete.`,
+        toolsUsed,
+      }
     }
 
     messages.push({ ...response })
@@ -276,6 +350,7 @@ async function runOpenAIChat(
       }
 
       if (!toolsUsed.includes(toolName)) toolsUsed.push(toolName)
+      metrics.toolCalls++
       await onToolRequest?.(toolName)
       const cacheKey = getToolCallCacheKey(toolName, args)
       const cacheResult = shouldCacheToolResult(toolName)
@@ -342,20 +417,21 @@ export async function executeToolWithProgress(
   args: Record<string, unknown>,
   userMessage: string,
   onDesktopTaskProgress?: (progress: DesktopTaskProgress) => void | Promise<void>,
-  scopedBrowserToolExecutor?: BrowserToolExecutor,
 ): Promise<string> {
-  if (BROWSER_TOOL_NAMES.has(toolName)) {
-    const executor = scopedBrowserToolExecutor ?? browserToolExecutor
-    if (!executor) throw new Error('Jarvis Web Agent is not connected.')
+  if (isAgentMouseTool(toolName)) {
     await onDesktopTaskProgress?.({
       status: 'running',
       toolName,
-      message: `Browser action: ${toolName}`,
+      message: `AgentMouse action: ${toolName}`,
     })
-    const result = await executor(toolName, args)
+    const result = await callAgentMouseTool(toolName, args)
     await onDesktopTaskProgress?.({ status: 'step', toolName, message: result })
     return result
   }
+  if (LEGACY_DESKTOP_AUTOMATION_TOOLS.has(toolName)) {
+    throw new Error(`Legacy desktop automation tool '${toolName}' is disabled. Use AgentMouse pointer_* tools.`)
+  }
+
   if (!isDesktopAction(toolName, args)) return executeTool(toolName, args, userMessage)
 
   await onDesktopTaskProgress?.({
@@ -384,7 +460,10 @@ function getToolCallCacheKey(toolName: string, args: Record<string, unknown>): s
 }
 
 function shouldCacheToolResult(toolName: string): boolean {
-  return toolName !== 'get_ui_tree' && toolName !== 'execute_terminal_command' && toolName !== 'get_terminal_status'
+  return !isAgentMouseTool(toolName)
+    && toolName !== 'get_ui_tree'
+    && toolName !== 'execute_terminal_command'
+    && toolName !== 'get_terminal_status'
 }
 
 class ChatSession {
@@ -654,8 +733,10 @@ class ChatSession {
     toolName: string,
     userName: string,
     userMessage: string,
+    taskMetrics: ChatTaskMetrics,
   ): Promise<string> {
     const name = userName || 'Ali'
+    if (isAgentMouseTool(toolName)) return `Theek hai ${name}, abhi karta hoon...`
 
     const toolContext: Record<string, string> = {
       open_app: 'app khol raha hai',
@@ -705,14 +786,33 @@ class ChatSession {
         'Koi markdown, koi emoji, koi extra text nahi.'
       const geminiKey = getGeminiKey()
       const openaiKey = getOpenAIKey()
-      const ack = getChatProvider() === 'gemini' && geminiKey
-        ? await geminiText(prompt, FAST, { systemInstruction }, 10_000)
-        : getChatProvider() === 'openai' && openaiKey
-          ? (await requestOpenAIChat(openaiKey, [
+      let ack = ''
+      if (getChatProvider() === 'gemini' && geminiKey) {
+        ack = await geminiText(
+          prompt,
+          FAST,
+          { systemInstruction },
+          10_000,
+          '',
+          '',
+          (model, usage) => recordTaskUsage(taskMetrics, model, {
+            inputTokens: usage?.promptTokenCount,
+            outputTokens: usage?.candidatesTokenCount,
+            totalTokens: usage?.totalTokenCount,
+          }),
+        )
+      } else if (getChatProvider() === 'openai' && openaiKey) {
+        const response = await requestOpenAIChat(openaiKey, [
               { role: 'system', content: systemInstruction },
               { role: 'user', content: prompt },
-            ])).content
-          : ''
+            ])
+        recordTaskUsage(taskMetrics, OPENAI_CHAT_MODEL, {
+          inputTokens: response.usage?.prompt_tokens,
+          outputTokens: response.usage?.completion_tokens,
+          totalTokens: response.usage?.total_tokens,
+        })
+        ack = response.content || ''
+      }
 
       const cleaned = (ack || '').trim().replace(/^["']|["']$/g, '')
       if (cleaned && cleaned.length > 3 && cleaned.length < 200) {
@@ -779,6 +879,7 @@ class ChatSession {
     const geminiKey = getGeminiKey()
     const openaiKey = getOpenAIKey()
     const chatProvider = getChatProvider()
+    const taskMetrics = createChatTaskMetrics(chatProvider ?? 'gemini', msg)
 
     if (options.persistToFirestore !== false) {
       await this.saveMessageToFirestore(userId, 'user', msg, userHistoryMessage.timestamp)
@@ -799,10 +900,11 @@ class ChatSession {
           conversationContext,
           msg,
           toolResultCache,
+          taskMetrics,
           onDesktopTaskProgress,
           async (toolName) => {
             if (ackSent) return
-            ackText = await this.getNaturalAcknowledgment(toolName, userName, msg)
+            ackText = await this.getNaturalAcknowledgment(toolName, userName, msg, taskMetrics)
             await onAcknowledgment?.(ackText)
             ackSent = true
           },
@@ -822,22 +924,15 @@ class ChatSession {
         return new GoogleGenAI({ apiKey: activeKey })
       }
 
-      const models = [
-        DEFAULT_GEMINI_MODEL,
-        'gemini-3.8-flash',
-        'gemini-3.1-pro-preview',
-        'gemini-3.6-flash',
-        'gemini-3.5-flash-lite',
-        'gemini-3.5-flash',
-        'gemini-2.5-flash',
-      ]
+      const models = [...GEMINI_CHAT_FALLBACK_MODELS]
 
       const toolConfig = {
         functionCallingConfig: {
           mode: 'AUTO' as const,
         },
       }
-      const toolsConfig: any[] = [{ functionDeclarations: TEXT_CHAT_TOOLS }]
+      const geminiTools = [...TEXT_CHAT_TOOLS, ...getAgentMouseFunctionDeclarations()]
+      const toolsConfig: any[] = [{ functionDeclarations: geminiTools }]
       const toolOptions = toolsConfig.length > 0 ? { tools: toolsConfig, toolConfig } : {}
 
       const workingContents: any[] = [...conversationContext]
@@ -847,7 +942,7 @@ class ChatSession {
 
       for (const model of models) {
         try {
-          console.log(`[ChatSession] Trying ${model} with ${toolsConfig.length ? TEXT_CHAT_TOOLS.length : 0} tools`)
+          console.log(`[ChatSession] Trying ${model} with ${geminiTools.length} tools`)
           response = await createGeminiClient().models.generateContent({
             model,
             contents: workingContents,
@@ -855,6 +950,11 @@ class ChatSession {
               systemInstruction: systemPrompt,
               ...toolOptions,
             } as any,
+          })
+          recordTaskUsage(taskMetrics, model, {
+            inputTokens: response.usageMetadata?.promptTokenCount,
+            outputTokens: response.usageMetadata?.candidatesTokenCount,
+            totalTokens: response.usageMetadata?.totalTokenCount,
           })
           break
         } catch (e: any) {
@@ -873,6 +973,11 @@ class ChatSession {
                   systemInstruction: systemPrompt,
                   ...toolOptions,
                 } as any,
+              })
+              recordTaskUsage(taskMetrics, model, {
+                inputTokens: response.usageMetadata?.promptTokenCount,
+                outputTokens: response.usageMetadata?.candidatesTokenCount,
+                totalTokens: response.usageMetadata?.totalTokenCount,
               })
               console.log(`[ChatSession] ✅ Retry successful (${model})`)
               break
@@ -896,13 +1001,12 @@ class ChatSession {
 
       if (!response) throw lastError || new Error('All models failed')
 
-      const MAX_TOOL_ROUNDS = 5
-      let rounds = 0
+      const MAX_TOOL_ROUNDS = taskMetrics.maxRounds
+      let rounds = 1
       let ackSent = false
 
-      while (rounds < MAX_TOOL_ROUNDS) {
+      while (rounds <= MAX_TOOL_ROUNDS) {
         if (this.activeUserId !== userId) return { text: 'Account changed; the chat response was discarded.', toolsUsed }
-        rounds++
 
         const candidate = response.candidates?.[0]
         const modelParts: any[] = candidate?.content?.parts || []
@@ -915,7 +1019,7 @@ class ChatSession {
         console.log(`[ChatSession] Round ${rounds}: ${functionCallParts.length} function calls`)
         if (rounds === 1 && functionCallParts.length > 0 && !ackSent) {
           const toolName = functionCallParts[0]?.functionCall?.name || ''
-          const naturalAck = await this.getNaturalAcknowledgment(toolName, userName, msg)
+          const naturalAck = await this.getNaturalAcknowledgment(toolName, userName, msg, taskMetrics)
           ackText = naturalAck
           console.log(`[ChatSession] 🔊 Natural ack: "${naturalAck}"`)
           await onAcknowledgment?.(naturalAck)
@@ -926,6 +1030,10 @@ class ChatSession {
           replyText = (response.text || '').trim()
           break
         }
+        if (rounds >= MAX_TOOL_ROUNDS) {
+          replyText = `Stopped after ${MAX_TOOL_ROUNDS} model rounds to avoid excessive calls. The task is incomplete.`
+          break
+        }
 
         const functionResponses: any[] = []
         for (const part of functionCallParts) {
@@ -934,6 +1042,7 @@ class ChatSession {
           const toolName = call.name
           const args = call.args || {}
           if (!toolsUsed.includes(toolName)) toolsUsed.push(toolName)
+          taskMetrics.toolCalls++
           console.log(`[ChatSession] Executing tool: ${toolName}`)
           const cacheKey = getToolCallCacheKey(toolName, args)
           const cacheResult = shouldCacheToolResult(toolName)
@@ -963,6 +1072,12 @@ class ChatSession {
                 ...toolOptions,
               } as any,
             })
+            recordTaskUsage(taskMetrics, models[0], {
+              inputTokens: response.usageMetadata?.promptTokenCount,
+              outputTokens: response.usageMetadata?.candidatesTokenCount,
+              totalTokens: response.usageMetadata?.totalTokenCount,
+            })
+            rounds++
             followUpSuccess = true
             break
           } catch (e: any) {
@@ -997,6 +1112,7 @@ class ChatSession {
     } catch (e: any) {
       const message = sanitizeApiKeyText(e)
       console.error('[ChatSession] Chat request failed:', message)
+      logChatTaskMetrics(taskMetrics)
       return { text: `Error: ${message}`, toolsUsed }
     }
 
@@ -1013,7 +1129,10 @@ class ChatSession {
       await this.saveMessageToFirestore(userId, 'assistant', replyText, assistantHistoryMessage.timestamp)
     }
 
-    const memorySaved = await this.tryExtractMemory(userId, msg, replyText)
+    const memorySaved = isSimpleLaunchAndTypeTask(msg)
+      ? false
+      : await this.tryExtractMemory(userId, msg, replyText, taskMetrics)
+    logChatTaskMetrics(taskMetrics)
     if (this.activeUserId !== userId) return { text: 'Account changed; the chat response was discarded.', toolsUsed }
     this.notifyTaskCompletion(toolsUsed)
     return {
@@ -1050,6 +1169,7 @@ class ChatSession {
     const geminiKey = getGeminiKey()
     const openaiKey = getOpenAIKey()
     const chatProvider = getChatProvider()
+    const taskMetrics = createChatTaskMetrics(chatProvider ?? 'gemini', msg)
 
     await this.saveMessageToFirestore(userId, 'user', msg, userHistoryMessage.timestamp)
     if (this.activeUserId !== userId) return { text: 'Account changed; the chat response was discarded.' }
@@ -1066,6 +1186,7 @@ class ChatSession {
           conversationContext,
           msg,
           toolResultCache,
+          taskMetrics,
           onDesktopTaskProgress,
           undefined,
           () => this.activeUserId === userId,
@@ -1092,19 +1213,10 @@ class ChatSession {
         return new GoogleGenAI({ apiKey: activeKey })
       }
 
-      const models = [
-        DEFAULT_GEMINI_MODEL,
-        'gemini-3.8-flash',
-        'gemini-3.1-pro-preview',
-        'gemini-3.6-flash',
-        'gemini-3.5-flash-lite',
-        'gemini-3.5-flash',
-        'gemini-2.5-flash',
-      ]
+      const models = [...GEMINI_CHAT_FALLBACK_MODELS]
 
-      const toolsConfig: any[] = [
-        { functionDeclarations: TEXT_CHAT_TOOLS },
-      ]
+      const geminiTools = [...TEXT_CHAT_TOOLS, ...getAgentMouseFunctionDeclarations()]
+      const toolsConfig: any[] = [{ functionDeclarations: geminiTools }]
 
       const toolConfig = {
         functionCallingConfig: { mode: 'AUTO' as const },
@@ -1128,6 +1240,11 @@ class ChatSession {
               toolConfig,
             } as any,
           })
+          recordTaskUsage(taskMetrics, m, {
+            inputTokens: response.usageMetadata?.promptTokenCount,
+            outputTokens: response.usageMetadata?.candidatesTokenCount,
+            totalTokens: response.usageMetadata?.totalTokenCount,
+          })
           model = m
           break
         } catch (e: any) {
@@ -1138,12 +1255,11 @@ class ChatSession {
 
       if (!response) throw lastError || new Error('All models failed')
 
-      const MAX_TOOL_ROUNDS = 5
-      let rounds = 0
+      const MAX_TOOL_ROUNDS = taskMetrics.maxRounds
+      let rounds = 1
 
-      while (rounds < MAX_TOOL_ROUNDS) {
+      while (rounds <= MAX_TOOL_ROUNDS) {
         if (this.activeUserId !== userId) return { text: 'Account changed; the chat response was discarded.', toolsUsed }
-        rounds++
 
         const candidate = response.candidates?.[0]
         const modelParts: any[] = candidate?.content?.parts || []
@@ -1169,6 +1285,12 @@ class ChatSession {
           }
           break
         }
+        if (rounds >= MAX_TOOL_ROUNDS) {
+          fullReply = `Stopped after ${MAX_TOOL_ROUNDS} model rounds to avoid excessive calls. The task is incomplete.`
+          onChunk(fullReply, false)
+          onChunk('', true)
+          break
+        }
 
         const functionResponses: any[] = []
         let duplicateToolResult: string | null = null
@@ -1178,6 +1300,7 @@ class ChatSession {
           const toolName = call.name
           const args = call.args || {}
           if (!toolsUsed.includes(toolName)) toolsUsed.push(toolName)
+          taskMetrics.toolCalls++
           console.log(`[ChatSession-Stream] Executing: ${toolName}`)
           const cacheKey = getToolCallCacheKey(toolName, args)
           const cacheResult = shouldCacheToolResult(toolName)
@@ -1214,6 +1337,12 @@ class ChatSession {
               toolConfig,
             } as any,
           })
+          recordTaskUsage(taskMetrics, model, {
+            inputTokens: response.usageMetadata?.promptTokenCount,
+            outputTokens: response.usageMetadata?.candidatesTokenCount,
+            totalTokens: response.usageMetadata?.totalTokenCount,
+          })
+          rounds++
         } catch (e: any) {
           console.error(`[ChatSession-Stream] Round ${rounds} follow-up failed:`, sanitizeApiKeyText(e, geminiKey))
           throw e
@@ -1229,6 +1358,8 @@ class ChatSession {
         text: `Error: ${sanitizeApiKeyText(e)}`,
         toolsUsed,
       }
+    } finally {
+      logChatTaskMetrics(taskMetrics)
     }
 
     if (this.activeUserId !== userId) return { text: 'Account changed; the chat response was discarded.', toolsUsed }
@@ -1268,6 +1399,7 @@ class ChatSession {
     userId: string,
     userMsg: string,
     assistantReply: string,
+    taskMetrics: ChatTaskMetrics,
   ): Promise<boolean> {
     try {
       if (userMsg.trim().length < 5) return false
@@ -1296,29 +1428,43 @@ class ChatSession {
         `Agar koi fact nahi mila to empty object {} return karo.`
 
       const openaiKey = getOpenAIKey()
-      const extractedJson = getChatProvider() === 'openai' && openaiKey
-        ? JSON.parse((await requestOpenAIChat(openaiKey, [
+      let extractedJson: unknown
+      if (getChatProvider() === 'openai' && openaiKey) {
+        const response = await requestOpenAIChat(openaiKey, [
             {
               role: 'system',
               content: 'Tum ek aisa AI ho jo sirf valid JSON return karta hai. Koi markdown ya text nahi.',
             },
             { role: 'user', content: memoryPrompt },
-          ], { jsonMode: true })).content || '{}')
-        : await geminiJson(
+          ], { jsonMode: true })
+        recordTaskUsage(taskMetrics, OPENAI_CHAT_MODEL, {
+          inputTokens: response.usage?.prompt_tokens,
+          outputTokens: response.usage?.completion_tokens,
+          totalTokens: response.usage?.total_tokens,
+        })
+        extractedJson = JSON.parse(response.content || '{}') as unknown
+      } else {
+        extractedJson = await geminiJson(
             memoryPrompt,
             FAST,
             {
               systemInstruction: 'Tum ek aisa AI ho jo sirf valid JSON return karta hai. Koi markdown ya text nahi.',
             },
             10_000,
+            '',
+            null,
+            (model, usage) => recordTaskUsage(taskMetrics, model, {
+              inputTokens: usage?.promptTokenCount,
+              outputTokens: usage?.candidatesTokenCount,
+              totalTokens: usage?.totalTokenCount,
+            }),
           )
-
-      if (!extractedJson || typeof extractedJson !== 'object') {
-        return false
       }
 
+      if (!isRecord(extractedJson)) return false
+
       const hasFacts = Object.keys(extractedJson).some(
-        (cat) => extractedJson[cat] && Object.keys(extractedJson[cat]).length > 0
+        (category) => isRecord(extractedJson[category]) && Object.keys(extractedJson[category]).length > 0
       )
 
       if (hasFacts) {

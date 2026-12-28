@@ -1,5 +1,6 @@
 import { nowMillis } from '../../lib/date'
 import { getGeminiKey, sanitizeApiKeyText } from './configManager'
+import { GEMINI_TRANSCRIPTION_MODELS } from './modelCatalog'
 
 // ── Retry Configuration ────────────────────────────────────────────────────
 const MAX_RETRIES = 3                    // Har model ke liye 3 koshish
@@ -67,15 +68,8 @@ export async function geminiAudioToTextStream(
     'add commentary, greetings, or acknowledgments. Just output the ' +
     'exact words the speaker said.'
 
-  const models = [
-    'gemini-3.5-transcribe',
-    'gemini-3.8-flash',
-    'gemini-3.5-flash-lite',
-    'gemini-3.1-flash-lite',
-  ]
-
   let lastError: any = null
-  for (const model of models) {
+  for (const model of GEMINI_TRANSCRIPTION_MODELS) {
     for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
       try {
         console.log(`[GeminiAudio] Transcribing with ${model} (attempt ${attempt}/${MAX_RETRIES})...`)

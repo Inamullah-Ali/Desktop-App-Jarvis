@@ -1,11 +1,17 @@
 import { nowMillis } from '../../lib/date'
 import { GoogleGenAI } from '@google/genai'
 import {
-  DEFAULT_GEMINI_MODEL,
   getGeminiKey,
   getGeminiApiConfigurationId,
   sanitizeApiKeyText,
 } from './configManager'
+import {
+  DEFAULT_GEMINI_MODEL,
+  GEMINI_FAST_MODELS,
+  GEMINI_LIVE_MODELS,
+  GEMINI_SEARCH_MODELS,
+  GEMINI_SMART_MODELS,
+} from './modelCatalog'
 
 // ── Ladder Definitions ─────────────────────────────────────────────────────
 export const FAST = 'fast'
@@ -15,37 +21,10 @@ export const LIVE = 'live'
 
 // Model ladders — gemini.py se exactly copied
 const LADDERS: Record<string, string[]> = {
-  [FAST]: [
-    DEFAULT_GEMINI_MODEL,
-    'gemini-3.8-flash',
-    'gemini-3.5-flash-lite',
-    'gemini-3.1-flash-lite',
-    'gemini-3.5-flash',
-    'gemini-3.6-flash',
-    'gemini-2.5-flash',
-  ],
-  [SMART]: [
-    DEFAULT_GEMINI_MODEL,
-    'gemini-3.8-flash',
-    'gemini-3.1-pro-preview',
-    'gemini-3.6-flash',
-    'gemini-3.5-flash',
-    'gemini-3-flash-preview',
-    'gemini-2.5-flash',
-  ],
-  [SEARCH]: [
-    DEFAULT_GEMINI_MODEL,
-    'gemini-3.8-flash',
-    'gemini-3.5-flash-lite',
-    'gemini-2.5-flash',
-  ],
+  [FAST]: [...GEMINI_FAST_MODELS],
+  [SMART]: [...GEMINI_SMART_MODELS],
+  [SEARCH]: [...GEMINI_SEARCH_MODELS],
 }
-
-export const LIVE_MODELS = [
-  'gemini-3.8-live',
-  'gemini-3.1-flash-live-preview',
-  'gemini-2.5-flash-native-audio-preview-12-2025',
-]
 
 // ── Cooldowns ──────────────────────────────────────────────────────────────
 const COOLDOWN_SECONDS = 300        // 5 min — quota
@@ -97,8 +76,8 @@ export function liveModel(): string {
 }
 
 export function liveModels(): string[] {
-  const available = LIVE_MODELS.filter((model) => !isCooling(model))
-  return available.length > 0 ? available : LIVE_MODELS
+  const available = GEMINI_LIVE_MODELS.filter((model) => !isCooling(model))
+  return available.length > 0 ? available : [...GEMINI_LIVE_MODELS]
 }
 
 export function noteLiveFailure(model: string, err: string): boolean {
@@ -158,6 +137,11 @@ export async function callGemini(
   config: any = null,
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
   key: string = '',
+  onUsage?: (model: string, usage: {
+    promptTokenCount?: number
+    candidatesTokenCount?: number
+    totalTokenCount?: number
+  } | undefined) => void,
 ): Promise<any> {
   const resolvedKey = key || getGeminiKey()
   if (!resolvedKey) {
@@ -193,6 +177,7 @@ export async function callGemini(
         contents,
         config: config || undefined,
       })
+      onUsage?.(model, response.usageMetadata)
       return response
     } catch (e: any) {
       const msg = sanitizeApiKeyText(e, resolvedKey)
@@ -229,8 +214,13 @@ export async function geminiText(
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
   key: string = '',
   defaultValue: string = '',
+  onUsage?: (model: string, usage: {
+    promptTokenCount?: number
+    candidatesTokenCount?: number
+    totalTokenCount?: number
+  } | undefined) => void,
 ): Promise<string> {
-  const resp = await callGemini(contents, tier, config, timeoutMs, key)
+  const resp = await callGemini(contents, tier, config, timeoutMs, key, onUsage)
   if (!resp) return defaultValue
   const text = (resp.text || '').trim()
   return text || defaultValue
@@ -244,8 +234,13 @@ export async function geminiJson(
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
   key: string = '',
   defaultValue: any = null,
+  onUsage?: (model: string, usage: {
+    promptTokenCount?: number
+    candidatesTokenCount?: number
+    totalTokenCount?: number
+  } | undefined) => void,
 ): Promise<any> {
-  let raw = await geminiText(contents, tier, config, timeoutMs, key)
+  let raw = await geminiText(contents, tier, config, timeoutMs, key, '', onUsage)
   if (!raw) return defaultValue
 
   // Strip markdown fences / prose

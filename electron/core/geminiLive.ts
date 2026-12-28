@@ -7,6 +7,7 @@ import { formatCompleteMemoryForPrompt, loadMemory } from '../memory/memoryManag
 import { getGeminiKey, getVoice, sanitizeApiKeyText } from './configManager'
 import { geminiTextToSpeech } from './tts'
 import { liveModels, noteLiveFailure } from './gemini'
+import { getAgentMouseFunctionDeclarations } from '../../src/main/mcpClient'
 
 const INPUT_SAMPLE_RATE = 16_000
 const OUTPUT_SAMPLE_RATE = 24_000
@@ -224,6 +225,7 @@ class GeminiLiveVoiceChat {
             tools: [{
               functionDeclarations: [
                 ...GEMINI_LIVE_TOOLS.filter((tool) => tool.name !== 'inspect_screen'),
+                ...getAgentMouseFunctionDeclarations(),
                 ...LIVE_VISION_TOOLS,
               ] as FunctionDeclaration[],
             }],
@@ -305,11 +307,11 @@ class GeminiLiveVoiceChat {
       conversationContext +
       `\n\nYou are in a live voice conversation as ${characterName}. Keep spoken answers concise. Use available tools for desktop tasks. ` +
       'Only inspect the screen when the user asks or it is needed, and only if screen sharing is enabled. ' +
-      '\nWEB AGENT: For every request involving a website, browser page, account, order, browser tab, or web data, you MUST call web_agent_task with the complete original request. This runs the same step-by-step Web Agent used by Text Chat. Do not use desktop tools for website tasks. After a manual browser handoff, never ask the user to speak a password or one-time code; ask them to enter it directly in the browser or secure Jarvis card, then call web_agent_continue after they say it is done. Use the on-screen Jarvis prompt for approvals and never approve on the user\'s behalf. ' +
-      '\nARTICLE READING: If the user asks you to read an article aloud, use the Web Agent to inspect the current article and provide a spoken, detailed summary. Do not falsely claim that website text cannot be accessed. Do not reproduce an entire third-party copyrighted article; offer a summary or a short excerpt instead. ' +
+      '\nJarvis starts AgentMouse once at app startup with pointer_open({allowInput: true}); do not call it per task. For simple app-open-and-type tasks, make one pointer_batch call with launchTarget and all actions in steps, and screenshotAfter=false. Jarvis prepares the app target internally; do not call pointer_app or pointer_observe separately for this simple flow. Batch related UI actions, avoid observing after every action, and stop after at most 3 model rounds on simple tasks. Use only AgentMouse pointer_* tools; never use shell commands, legacy UI tools, or a browser extension. ' +
+      '\nARTICLE READING: If the user asks you to read an article aloud, use AgentMouse pointer_observe or pointer_read_text to inspect the current browser page and provide a spoken, detailed summary. Do not falsely claim that website text cannot be accessed. Do not reproduce an entire third-party copyrighted article; offer a summary or a short excerpt instead. ' +
       '\nSOFTWARE DEVELOPMENT: Handle coding requests directly with available file and terminal tools. Work only in a project the user identified or authorized; inspect relevant files, make the requested changes, and run available checks. Never hand coding work to a background employee or claim a change or check succeeded without verifying it. If available tools cannot safely make or verify the change, explain that limitation clearly. ' +
       '\nLIVE VISION: When the enabled shared screen would materially help, you may request one frame without asking for each capture. ' +
-      'Use get_ui_tree to verify desktop UI state after actions. Use inspect_screen only for visual questions, or as an emergency coordinate fallback after an explicitly empty UI tree. ' +
+      'Use inspect_screen only to answer visual questions; use AgentMouse pointer_* tools for desktop UI actions. ' +
       'A disabled permission will be rejected; do not claim to have seen anything unless a vision tool succeeds.'
   }
 

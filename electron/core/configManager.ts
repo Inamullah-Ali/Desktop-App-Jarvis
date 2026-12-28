@@ -5,8 +5,6 @@ import { safeStorage } from 'electron'
 import { getAccountDataDirectory } from './accountData'
 import { isApiKeySyncSnapshot, type ApiKeySyncSnapshot } from './apiKeySync'
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite'
-
 let activeUserId: string | null = null
 
 export type GeminiApiConfigurationStatus =

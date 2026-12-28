@@ -1,5 +1,6 @@
 import { nowMillis } from '../../lib/date'
 import { getGeminiKey, getVoice, sanitizeApiKeyText } from './configManager'
+import { GEMINI_TTS_MODELS } from './modelCatalog'
 
 // ── Gemini TTS: Text → PCM Audio (24 kHz, 16-bit mono) ─────────────────────
 export async function geminiTextToSpeech(
@@ -24,11 +25,7 @@ export async function geminiTextToSpeech(
   const start = nowMillis()
 
   let lastError: unknown
-  for (const model of [
-    'gemini-3.8-flash-tts',
-    'gemini-3.1-flash-tts-preview',
-    'gemini-2.5-flash-preview-tts',
-  ]) {
+  for (const model of GEMINI_TTS_MODELS) {
     try {
       const response = await client.models.generateContent({
         model,

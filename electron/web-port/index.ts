@@ -38,16 +38,8 @@ import type {
   SavedLoginSummary,
   SaveLoginCredentialInput
 } from '../../src/types/webAgent'
+import { WEB_AGENT_LIVE_MODELS, WEB_AGENT_TEXT_MODELS } from '../core/modelCatalog'
 
-const TEXT_MODELS = [
-  'gemini-3.5-flash-lite',
-  'gemini-3.5-flash',
-  'gemini-4-neon',
-  'gemini-4-hydrogen',
-  'gemini-3.8-flash',
-  'gemini-4-carbon'
-] as const
-const LIVE_MODELS = ['gemini-live-1', 'gemini-4-live', 'gemini-3.8-live'] as const
 const MODEL_QUOTA_COOLDOWN_MS = 15 * 60 * 1000
 const MODEL_UNAVAILABLE_COOLDOWN_MS = 24 * 60 * 60 * 1000
 const MODEL_OVERLOAD_COOLDOWN_MS = 60 * 1000
@@ -803,7 +795,7 @@ async function generateTextWithFallback<T>(
   generate: (model: string) => Promise<T>,
   preferredIndex = 0
 ): Promise<{ response: T; modelIndex: number }> {
-  const candidates = availableModelIndexes(TEXT_MODELS, preferredIndex)
+  const candidates = availableModelIndexes(WEB_AGENT_TEXT_MODELS, preferredIndex)
   if (candidates.length === 0) {
     throw new Error(
       'All Gemini text models are temporarily unavailable or quota-limited. Check your Gemini quota and try again later.'
@@ -813,7 +805,7 @@ async function generateTextWithFallback<T>(
   let lastError: unknown
   for (let position = 0; position < candidates.length; position += 1) {
     const modelIndex = candidates[position]
-    const model = TEXT_MODELS[modelIndex]
+    const model = WEB_AGENT_TEXT_MODELS[modelIndex]
     try {
       return { response: await generate(model), modelIndex }
     } catch (error) {
@@ -821,7 +813,7 @@ async function generateTextWithFallback<T>(
       if (!reason) throw error
       modelCooldowns.set(model, Date.now() + cooldownForModelFailure(reason))
       lastError = error
-      const nextModel = TEXT_MODELS[candidates[position + 1]]
+      const nextModel = WEB_AGENT_TEXT_MODELS[candidates[position + 1]]
       if (nextModel) {
         console.warn(`[gemini] ${model} is ${reason}; trying ${nextModel}.`)
       }
@@ -2066,7 +2058,7 @@ async function startVoiceSession(): Promise<{ status: string }> {
     apiKey: await requireApiKey(),
     httpOptions: { apiVersion: 'v1beta' }
   })
-  const candidates = availableModelIndexes(LIVE_MODELS, liveModelIndex)
+  const candidates = availableModelIndexes(WEB_AGENT_LIVE_MODELS, liveModelIndex)
   let lastError: unknown
   for (const modelIndex of candidates) {
     try {
@@ -2077,11 +2069,11 @@ async function startVoiceSession(): Promise<{ status: string }> {
       if (!reason) {
         throw error
       }
-      modelCooldowns.set(LIVE_MODELS[modelIndex], Date.now() + cooldownForModelFailure(reason))
+      modelCooldowns.set(WEB_AGENT_LIVE_MODELS[modelIndex], Date.now() + cooldownForModelFailure(reason))
       lastError = error
-      const nextModel = LIVE_MODELS[candidates[candidates.indexOf(modelIndex) + 1]]
+      const nextModel = WEB_AGENT_LIVE_MODELS[candidates[candidates.indexOf(modelIndex) + 1]]
       if (nextModel) {
-        console.warn(`[gemini-live] ${LIVE_MODELS[modelIndex]} is ${reason}; trying ${nextModel}.`)
+        console.warn(`[gemini-live] ${WEB_AGENT_LIVE_MODELS[modelIndex]} is ${reason}; trying ${nextModel}.`)
       }
     }
   }
@@ -2094,7 +2086,7 @@ async function startVoiceSession(): Promise<{ status: string }> {
 
 async function connectLiveModel(ai: GoogleGenAI, modelIndex: number): Promise<void> {
   const generation = ++liveGeneration
-  const model = LIVE_MODELS[modelIndex]
+  const model = WEB_AGENT_LIVE_MODELS[modelIndex]
   const session = await ai.live.connect({
     model,
     config: {
@@ -2173,7 +2165,10 @@ async function switchLiveModel(
   liveGeneration += 1
   activeSession?.close()
   emitVoiceEvent({ type: 'status', status: 'reconnecting' })
-  const candidates = availableModelIndexes(LIVE_MODELS, (failedModelIndex + 1) % LIVE_MODELS.length)
+  const candidates = availableModelIndexes(
+    WEB_AGENT_LIVE_MODELS,
+    (failedModelIndex + 1) % WEB_AGENT_LIVE_MODELS.length
+  )
   let lastError = initialError
   try {
     for (const modelIndex of candidates) {
@@ -2188,12 +2183,12 @@ async function switchLiveModel(
           lastError = error
           break
         }
-        modelCooldowns.set(LIVE_MODELS[modelIndex], Date.now() + cooldownForModelFailure(reason))
+        modelCooldowns.set(WEB_AGENT_LIVE_MODELS[modelIndex], Date.now() + cooldownForModelFailure(reason))
         lastError = error
-        const nextModel = LIVE_MODELS[candidates[candidates.indexOf(modelIndex) + 1]]
+        const nextModel = WEB_AGENT_LIVE_MODELS[candidates[candidates.indexOf(modelIndex) + 1]]
         if (nextModel) {
           console.warn(
-            `[gemini-live] ${LIVE_MODELS[modelIndex]} is ${reason}; trying ${nextModel}.`
+            `[gemini-live] ${WEB_AGENT_LIVE_MODELS[modelIndex]} is ${reason}; trying ${nextModel}.`
           )
         }
       }
@@ -2367,7 +2362,7 @@ ipcMain.handle('settings:test-key', async (_event, input?: unknown) => {
       config: { maxOutputTokens: 8 }
     })
   )
-  return { message: `Gemini connection successful using ${TEXT_MODELS[modelIndex]}.` }
+  return { message: `Gemini connection successful using ${WEB_AGENT_TEXT_MODELS[modelIndex]}.` }
 })
 ipcMain.handle('gmail:status', () => ({ connected: false }))
 ipcMain.handle('gmail:connect', async () => {
