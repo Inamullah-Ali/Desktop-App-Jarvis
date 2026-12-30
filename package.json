@@ -25,6 +25,7 @@
     "@fontsource-variable/geist": "^5.3.0",
     "@google/genai": "^2.24.0",
     "@huggingface/transformers": "^4.3.1",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@nut-tree-fork/nut-js": "^4.2.6",
     "@picovoice/porcupine-node": "^4.0.2",
     "@tabler/icons-react": "^3.50.0",

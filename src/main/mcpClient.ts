@@ -1,6 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import type { Tool } from '@modelcontextprotocol/sdk/types.js'
+import { app } from 'electron'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 
@@ -19,7 +20,9 @@ let lastLaunchedTarget: string | null = null
 
 function getAgentMouseServerPath(): string {
   const installDirectory = process.env.AGENTMOUSE_INSTALL_DIR
-    ?? path.join(process.env.LOCALAPPDATA ?? '', 'AgentMouse', '0.8.3')
+    ?? (app.isPackaged
+      ? path.join(process.resourcesPath, 'AgentMouse')
+      : path.join(app.getAppPath(), 'agentmouse'))
   return path.join(installDirectory, 'mcp-server.mjs')
 }
 
@@ -47,10 +50,19 @@ export async function connectAgentMouseMcp(): Promise<void> {
     throw new Error(`AgentMouse MCP server was not found at ${serverPath}`)
   }
 
+  const environment = Object.fromEntries(
+    Object.entries(process.env).filter(
+      (entry): entry is [string, string] => typeof entry[1] === 'string',
+    ),
+  )
+  const packaged = app.isPackaged
+  if (packaged) environment.ELECTRON_RUN_AS_NODE = '1'
+
   const transport = new StdioClientTransport({
-    command: 'node',
+    command: packaged ? process.execPath : 'node',
     args: [serverPath],
     cwd: path.dirname(serverPath),
+    env: environment,
   })
   const nextClient = new Client({ name: 'jarvis', version: '1.0.0' })
   await nextClient.connect(transport)

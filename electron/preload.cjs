@@ -96,8 +96,6 @@ contextBridge.exposeInMainWorld('jarvis', {
   saveVoice: (voice) => ipcRenderer.invoke('config:save-voice', voice),
 
   // ── TTS in text chat ───────────────────────────────────────────────────
-  getTtsInTextChat: () => ipcRenderer.invoke('config:get-tts-text-chat'),
-  saveTtsInTextChat: (enabled) => ipcRenderer.invoke('config:save-tts-text-chat', enabled),
   getProactiveAiEnabled: () => ipcRenderer.invoke('config:get-proactive-ai'),
   saveProactiveAiEnabled: (enabled) => ipcRenderer.invoke('config:save-proactive-ai', enabled),
   onProactiveMessage: (callback) => {
@@ -162,15 +160,8 @@ contextBridge.exposeInMainWorld('jarvis', {
   getDownloadHistory: () => ipcRenderer.invoke('download:get-history'),
   saveDownloadHistory: (history) => ipcRenderer.invoke('download:save-history', history),
 
-  // ── Gemini ─────────────────────────────────────────────────────────────
-  geminiText: (contents, tier) => ipcRenderer.invoke('gemini:text', contents, tier),
-  geminiJson: (contents, tier) => ipcRenderer.invoke('gemini:json', contents, tier),
+  // ── Gemini Live ────────────────────────────────────────────────────────
   geminiTest: () => ipcRenderer.invoke('gemini:test'),
-
-  // ── Local LLM ──────────────────────────────────────────────────────────
-  llmProvider: () => ipcRenderer.invoke('llm:provider'),
-  llmText: (prompt, system) => ipcRenderer.invoke('llm:text', prompt, system),
-  llmChat: (messages, tools) => ipcRenderer.invoke('llm:chat', messages, tools),
 
   // ── System alerts ──────────────────────────────────────────────────────
   onSystemAlert: (callback) => {
@@ -230,24 +221,12 @@ contextBridge.exposeInMainWorld('jarvis', {
   },
   chatClear: () => ipcRenderer.invoke('chat:clear'),
 
-  // ── Audio ──────────────────────────────────────────────────────────────
-  audioToTextStream: (base64Audio, mimeType) =>
-    ipcRenderer.invoke('audio:to-text-stream', base64Audio, mimeType),
-  onAudioChunk: (callback) => {
-    const handler = (_event, chunk) => callback(chunk)
-    ipcRenderer.on('audio:chunk', handler)
-    return () => ipcRenderer.off('audio:chunk', handler)
-  },
-
   // ✅ Reminder TTS
   onReminderSpeak: (callback) => {
     const handler = (_event, data) => callback(data)
     ipcRenderer.on('reminder:speak', handler)
     return () => ipcRenderer.off('reminder:speak', handler)
   },
-
-  // ── TTS ────────────────────────────────────────────────────────────────
-  ttsSpeak: (text, voice) => ipcRenderer.invoke('tts:speak', text, voice),
 
   // ── Reminders ──────────────────────────────────────────────────────────
   onReminderFired: (callback) => {

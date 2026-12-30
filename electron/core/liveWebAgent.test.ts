@@ -29,6 +29,8 @@ test('routes online topic, shopping, and map requests through the Web Agent', ()
   assert.equal(getBrowserAppControlRequest('Chrome band hai, AI topic search karo'), null)
   assert.equal(isLikelyWebAgentRequest('Chrome band hai, AI topic search karo'), true)
   assert.equal(isLikelyWebAgentRequest('Chrome extension kaise load karun?'), true)
+  assert.equal(isLikelyWebAgentRequest('Daraz se mere orders nikal do'), true)
+  assert.equal(isLikelyWebAgentRequest('Notepad kholo aur Hello type karo'), false)
 })
 
 test('identifies simple browser app open and close commands', () => {
@@ -100,12 +102,14 @@ test('routes the original voice transcript through the Web Agent and resumes man
     (response) => published.push(response),
   )
 
+  assert.equal(executor.hasPendingTask(), false)
   const taskResult = await executor.execute(
     LIVE_WEB_AGENT_TASK_TOOL_NAME,
     { task: 'model paraphrase' },
     'Daraz se mere orders nikal do',
   )
   assert.match(taskResult, /say "done"/)
+  assert.equal(executor.hasPendingTask(), true)
   assert.deepEqual(requests[0], {
     conversationId: 'voice-conversation',
     turns: [{ role: 'user', text: 'Daraz se mere orders nikal do' }],
@@ -117,6 +121,7 @@ test('routes the original voice transcript through the Web Agent and resumes man
     'Maine login kar liya',
   )
   assert.equal(continueResult, 'The requested orders are ready.')
+  assert.equal(executor.hasPendingTask(), false)
   assert.deepEqual(requests[1], {
     conversationId: 'voice-conversation',
     turns: [
@@ -160,4 +165,36 @@ test('does not allow voice to bypass an on-screen approval prompt', async () => 
   const result = await executor.execute(LIVE_WEB_AGENT_CONTINUE_TOOL_NAME, { action: 'done' }, 'done')
   assert.match(result, /on-screen Jarvis prompt/)
   assert.equal(continuationCount, 0)
+})
+
+test('resetting a cancelled paused task allows a new Web Agent task', async () => {
+  let taskCount = 0
+  const executor = createLiveWebAgentExecutor(
+    'voice-conversation',
+    {
+      async handleWebChatSend() {
+        taskCount += 1
+        return {
+          text: 'Complete the browser step.',
+          interaction: {
+            type: 'manual_action_required',
+            reason: 'Complete sign-in.',
+            url: 'https://example.com/login',
+          },
+        }
+      },
+      async handleWebAgentContinue() {
+        return { text: 'Continued.' }
+      },
+    },
+    () => {},
+  )
+
+  await executor.execute(LIVE_WEB_AGENT_TASK_TOOL_NAME, { task: 'first task' }, 'first task')
+  assert.equal(executor.hasPendingTask(), true)
+  executor.reset()
+  assert.equal(executor.hasPendingTask(), false)
+
+  await executor.execute(LIVE_WEB_AGENT_TASK_TOOL_NAME, { task: 'next task' }, 'next task')
+  assert.equal(taskCount, 2)
 })

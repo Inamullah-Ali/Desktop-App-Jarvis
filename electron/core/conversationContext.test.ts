@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { historyForCurrentRequest, isStandaloneGreeting } from './conversationContext.ts'
+import {
+  formatLiveConversationHistory,
+  historyForCurrentRequest,
+  isStandaloneGreeting,
+} from './conversationContext.ts'
 
 test('treats a new greeting as its own turn instead of reviving older tasks', () => {
   const history = [
@@ -23,4 +27,16 @@ test('retains conversation context for explicit follow-ups and non-greeting requ
 
   assert.equal(isStandaloneGreeting('hi, song ke bare mein batao'), false)
   assert.equal(historyForCurrentRequest(history, 'pehla result kholo'), history)
+})
+
+test('seeds a new Live session with recent saved conversation context', () => {
+  const history = [
+    { role: 'user' as const, content: 'Daraz se order nikalo' },
+    { role: 'assistant' as const, content: 'Orders mil gaye, Excel file bana di.' }
+  ]
+
+  assert.deepEqual(formatLiveConversationHistory(history), [
+    'User: Daraz se order nikalo',
+    'Assistant: Orders mil gaye, Excel file bana di.'
+  ])
 })

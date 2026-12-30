@@ -12,6 +12,11 @@ import {
 
 const DARAZ_HOME_URL = 'https://www.daraz.pk'
 const MAX_VISIBLE_PAGE_TEXT_LENGTH = 200_000
+let latestDarazOrdersFilePath: string | null = null
+
+export function getLatestDarazOrdersFilePath(): string | null {
+  return latestDarazOrdersFilePath
+}
 
 function reserveDesktopFile(prefix: string): string {
   const desktop = app.getPath('desktop')
@@ -57,18 +62,22 @@ async function writeOrdersToExcel(orders: DarazOrder[]): Promise<string> {
   worksheet.columns = [
     { header: 'Order ID', key: 'orderId', width: 24 },
     { header: 'Date', key: 'date', width: 20 },
+    { header: 'Shop', key: 'shop', width: 28 },
+    { header: 'Product', key: 'product', width: 42 },
+    { header: 'Quantity', key: 'quantity', width: 12 },
     { header: 'Amount', key: 'amount', width: 22 },
     { header: 'Status', key: 'status', width: 24 },
   ]
   worksheet.views = [{ state: 'frozen', ySplit: 1 }]
   worksheet.getRow(1).font = { bold: true }
   worksheet.addRows(orders)
-  worksheet.autoFilter = { from: 'A1', to: 'D1' }
+  worksheet.autoFilter = { from: 'A1', to: 'G1' }
 
   const filePath = reserveDesktopFile('Daraz_Orders')
   await writeWorkbook(workbook, filePath)
+  latestDarazOrdersFilePath = filePath
   console.info(`[DarazOrderExport] Saved ${orders.length} visible orders to the Desktop.`)
-  return `Sir, aapki Excel file Desktop par save ho gayi hai (${path.basename(filePath)}).`
+  return `Daraz orders workbook saved: ${filePath} (${orders.length} orders).`
 }
 
 export const OPEN_DARAZ_IN_CHROME_TOOL = {
@@ -149,6 +158,10 @@ export const EXPORT_VISIBLE_WEB_DATA_TOOL = {
         },
         description: 'Visible table rows, with every cell copied from the supplied visible-page text.',
       },
+      file_name: {
+        type: 'STRING',
+        description: 'Optional filename stem using letters, numbers, underscores, or hyphens.',
+      },
     },
     required: ['visible_page_text', 'headers', 'rows'],
   },
@@ -167,6 +180,16 @@ export async function exportVisibleWebDataToExcel(args: Record<string, unknown>)
   }
 
   const table = parseVisibleWebTable(args.headers, args.rows, visiblePageText)
+  let fileName = 'Web_Data'
+  if ('file_name' in args) {
+    if (
+      typeof args.file_name !== 'string' ||
+      !/^[A-Za-z0-9_-]{1,40}$/.test(args.file_name)
+    ) {
+      throw new Error('The workbook filename must contain 1-40 letters, numbers, underscores, or hyphens.')
+    }
+    fileName = args.file_name
+  }
   const workbook = new ExcelJS.Workbook()
   workbook.creator = 'Jarvice'
   workbook.created = new Date()
@@ -180,7 +203,8 @@ export async function exportVisibleWebDataToExcel(args: Record<string, unknown>)
     to: { row: 1, column: table.headers.length },
   }
 
-  const filePath = reserveDesktopFile('Web_Data')
+  const filePath = reserveDesktopFile(fileName)
   await writeWorkbook(workbook, filePath)
-  return `Excel file saved to the Desktop: ${path.basename(filePath)} (${table.rows.length} rows).`
+  if (fileName === 'Daraz_Orders') latestDarazOrdersFilePath = filePath
+  return `Excel file saved: ${filePath} (${table.rows.length} rows).`
 }

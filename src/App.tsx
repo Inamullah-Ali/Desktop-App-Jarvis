@@ -22,7 +22,7 @@ export default function App() {
   }, [isLoggedIn, user?.uid])
 
   useEffect(() => {
-    const timeout = window.setTimeout(() => setShowSplash(false), 2_000)
+    const timeout = window.setTimeout(() => setShowSplash(false), 8_000)
     return () => window.clearTimeout(timeout)
   }, [])
 

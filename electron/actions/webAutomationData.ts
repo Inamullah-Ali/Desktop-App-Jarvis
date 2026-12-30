@@ -1,6 +1,9 @@
 export interface DarazOrder {
   orderId: string
   date: string
+  shop: string
+  product: string
+  quantity: string
   amount: string
   status: string
 }
@@ -103,17 +106,27 @@ function extractOrder(block: string): DarazOrder | null {
   const orderId = block.match(ORDER_ID_PATTERN)?.[1]
   if (!orderId) return null
 
+  const shop = block.match(
+    /\b(?:shop(?:ping)?(?:\s+name)?|seller|sold\s+by|store|merchant)\s*[:：-]\s*([^\r\n|]+)/i,
+  )?.[1]?.trim() ?? ''
+  const product = block.match(
+    /\b(?:product(?:\s+name)?|item(?:\s+name)?)\s*[:：-]\s*([^\r\n|]+)/i,
+  )?.[1]?.trim() ?? ''
+  const quantityMatch = block.match(
+    /\b(?:quantity|qty)\s*[:：-]?\s*(\d+)\b|\b(\d+)\s*(?:items?|units?)\b/i,
+  )
+  const quantity = quantityMatch?.[1] ?? quantityMatch?.[2] ?? ''
   const date = block.match(
     /\b(?:order\s*date|placed(?:\s+on)?|date)\s*:?\s*((?:\d{4}[-/]\d{1,2}[-/]\d{1,2})|(?:\d{1,2}[-/]\d{1,2}[-/]\d{2,4})|(?:[A-Z][a-z]+\s+\d{1,2},?\s+\d{4}))/i,
   )?.[1] ?? ''
   const amount = block.match(
-    /\b(?:order\s+total|total|amount|paid)\s*:?\s*((?:(?:PKR|Rs\.?|৳|Tk\.?|BDT|LKR|USD|\$)\s*[\d,.]+)|(?:[\d,.]+\s*(?:PKR|Rs\.?|৳|Tk\.?|BDT|LKR|USD)))/i,
+    /\b(?:order\s+total|total|amount|price|paid)\s*:?\s*((?:(?:PKR|Rs\.?|৳|Tk\.?|BDT|LKR|USD|\$)\s*[\d,.]+)|(?:[\d,.]+\s*(?:PKR|Rs\.?|৳|Tk\.?|BDT|LKR|USD)))/i,
   )?.[1] ?? ''
   const status = block.match(
     /\b(refund\s+in\s+progress|ready\s+to\s+ship|out\s+for\s+delivery|to\s+ship|to\s+receive|delivered|shipped|processing|packed|completed|cancelled|canceled|returned|refunded|pending)\b/i,
   )?.[1] ?? ''
 
-  return { orderId, date, amount, status }
+  return { orderId, date, shop, product, quantity, amount, status }
 }
 
 export function extractDarazOrders(textBlocks: string[]): DarazOrder[] {
@@ -136,6 +149,9 @@ export function extractDarazOrders(textBlocks: string[]): DarazOrder[] {
       orders.set(key, {
         orderId: existing.orderId,
         date: existing.date || order.date,
+        shop: existing.shop || order.shop,
+        product: existing.product || order.product,
+        quantity: existing.quantity || order.quantity,
         amount: existing.amount || order.amount,
         status: existing.status || order.status,
       })

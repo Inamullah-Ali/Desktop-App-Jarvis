@@ -9,20 +9,26 @@ import {
 
 test('extracts labeled order fields from order cards', () => {
   const orders = extractDarazOrders([
-    'Order ID: 123456789012 Order Date: 2026-11-30 Total: Rs. 2,450.00 Delivered',
-    'Order No: DZ-998877 Order Date: 12/01/2026 Amount: PKR 1,299.50 To Receive',
+    'Order ID: 123456789012\nOrder Date: 2026-11-30\nShop: Mellow Mart\nProduct: Huawei earbuds\nQuantity: 1\nTotal: Rs. 2,450.00\nDelivered',
+    'Order No: DZ-998877\nOrder Date: 12/01/2026\nSold by: City Store\nItem: USB-C cable\nQty: 2\nPrice: PKR 1,299.50\nTo Receive',
   ])
 
   assert.deepEqual(orders, [
     {
       orderId: '123456789012',
       date: '2026-11-30',
+      shop: 'Mellow Mart',
+      product: 'Huawei earbuds',
+      quantity: '1',
       amount: 'Rs. 2,450.00',
       status: 'Delivered',
     },
     {
       orderId: 'DZ-998877',
       date: '12/01/2026',
+      shop: 'City Store',
+      product: 'USB-C cable',
+      quantity: '2',
       amount: 'PKR 1,299.50',
       status: 'To Receive',
     },
@@ -39,6 +45,9 @@ test('merges duplicate cards and ignores text without an order ID', () => {
   assert.deepEqual(orders, [{
     orderId: '123456789012',
     date: '2026-11-30',
+    shop: '',
+    product: '',
+    quantity: '',
     amount: 'Rs. 2,450',
     status: 'Delivered',
   }])
@@ -58,7 +67,15 @@ test('only accepts visible order data from a verified My Orders page', () => {
     parseVisibleDarazOrderPage('My Orders\nOrder ID: DZ-1234\nOrder Date: 2026-12-01\nTotal: PKR 500\nDelivered'),
     {
       status: 'orders',
-      orders: [{ orderId: 'DZ-1234', date: '2026-12-01', amount: 'PKR 500', status: 'Delivered' }],
+      orders: [{
+        orderId: 'DZ-1234',
+        date: '2026-12-01',
+        shop: '',
+        product: '',
+        quantity: '',
+        amount: 'PKR 500',
+        status: 'Delivered',
+      }],
     },
   )
   assert.deepEqual(

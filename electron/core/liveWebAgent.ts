@@ -176,6 +176,7 @@ type PendingVoiceTask = {
 
 export type LiveWebAgentExecutor = {
   execute(toolName: string, args: Record<string, unknown>, userMessage: string): Promise<string>
+  hasPendingTask(): boolean
   observeExternalResponse(response: ChatResponse): void
   observePromptAnswer(): void
   reset(): void
@@ -277,6 +278,9 @@ export function createLiveWebAgentExecutor(
       updatePendingTask(response, turns)
       publishResponse(response)
       return responseForVoice(response)
+    },
+    hasPendingTask() {
+      return pendingTask !== null
     },
     observeExternalResponse(response) {
       updatePendingTask(response, pendingTask?.turns ?? [])

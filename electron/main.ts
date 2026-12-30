@@ -25,43 +25,30 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
-import { chatSession, executeToolWithProgress, setBrowserToolExecutor, type DesktopTaskProgress } from './core/chatSession'
+import { chatSession, executeToolWithProgress, type DesktopTaskProgress } from './core/chatSession'
 import {
   createLiveWebAgentExecutor,
   getBrowserAppControlRequest,
-  getWebAgentTaskForToolCall,
   isLikelyWebAgentRequest,
   LIVE_WEB_AGENT_CONTINUE_TOOL_NAME,
   LIVE_WEB_AGENT_TASK_TOOL_NAME,
-  type LiveWebAgentExecutor,
 } from './core/liveWebAgent'
-import { geminiAudioToTextStream } from './core/geminiAudio'
 import {
   sendGeminiLiveMicrophoneAudio,
+  sendGeminiLiveText,
   sendGeminiLiveVisionFrame,
   sendGeminiLiveProactivePrompt,
   resolveGeminiLiveVisionRequest,
   setGeminiLiveVisionPermission,
   startGeminiLiveVoiceChat,
-  getActiveGeminiLiveCharacter,
+  isGeminiLiveVoiceChatActive,
   switchGeminiLiveCharacterFromText,
   stopGeminiLiveVoiceChat,
   updateGeminiLiveCharacterNames,
 } from './core/geminiLive'
 import type { VoiceChatEvent } from './core/geminiLive'
-import {
-  sendOpenAILiveMicrophoneAudio,
-  sendOpenAILiveVisionFrame,
-  sendOpenAILiveProactivePrompt,
-  resolveOpenAILiveVisionRequest,
-  setOpenAILiveVisionPermission,
-  startOpenAILiveVoiceChat,
-  stopOpenAILiveVoiceChat,
-} from './core/openaiLive'
-import { geminiTextToSpeech } from './core/tts'
 import { setHighRamUsageHandler, startSystemMonitor } from './actions/systemMonitor'
 import {
-  getTtsInTextChat, saveTtsInTextChat,
   getProactiveAiEnabled, saveProactiveAiEnabled,
   getProactiveAiLastTriggeredAt, saveProactiveAiLastTriggeredAt,
   getCommandPrefix, saveCommandPrefix,
@@ -96,10 +83,8 @@ import dotenv from 'dotenv'
 dotenv.config({ path: path.resolve(process.cwd(), '.env') })
 process.env['JARVICE_EMBEDDED_WEBPORT'] = '1'
 const webPortModulePromise = import('./web-port/index')
-const liveVoiceWebAgentExecutors = new Map<string, LiveWebAgentExecutor>()
 import { NativeHostBridge } from './web-port/nativeHost'
 import type {
-  ChatResponse,
   SavedLoginSummary,
   SaveLoginCredentialInput,
 } from '../src/types/webAgent'
@@ -123,10 +108,9 @@ import {
 } from './web-port/gmailTools'
 
 // ── Core modules ──────────────────────────────────────────────────────────
-import { geminiText, geminiJson, testGeminiApiKey, resetGeminiModelCooldowns, FAST } from './core/gemini'
-import { callLlm, callLlmText, getLlmProvider } from './core/llmClient'
+import { testGeminiApiKey, resetGeminiModelCooldowns } from './core/gemini'
 import {
-  saveApiKeys, getOpenAIKey, saveOpenAIKey, getChatProvider, isConfigured,
+  saveApiKeys, saveOpenAIKey, isConfigured,
   getAssistantName, getUserName, getLiveCharacterNames, saveAssistantConfig,
   getVoice, saveVoice, AVAILABLE_VOICES,
 } from './core/configManager'
@@ -148,6 +132,11 @@ import {
 import { setReminderAccount } from './actions/reminder'
 import { getSoxExecutablePath } from './core/pathManager'
 import { stopTarsierMcp } from './actions/tarsier'
+import {
+  connectAgentMouseMcp,
+  disconnectAgentMouseMcp,
+  startAgentMouseController,
+} from '../src/main/mcpClient'
 import { getWeather } from './actions/weather'
 import {
   approveRamCleanupForReply,
@@ -220,11 +209,6 @@ if ($handle -ne [IntPtr]::Zero) {
 [pscustomobject]@{ processName = $processName } | ConvertTo-Json -Compress
 `
 const remoteControlToken = randomBytes(32).toString('hex')
-const pendingChatAcknowledgments = new Map<string, {
-  senderId: number
-  resolve: () => void
-  timeout: NodeJS.Timeout
-}>()
 const selectedScreenSources = new Map<number, string>()
 
 function preventSystemSleep(): void {
@@ -305,12 +289,10 @@ async function runProactiveTrigger(
   const triggeredAt = Date.now()
   if (!options.bypassCooldown && triggeredAt - getProactiveAiLastTriggeredAt() < PROACTIVE_COOLDOWN_MS) return
   proactiveRequestInFlight = true
-  const accountId = activeDesktopUserId
   const protectedProcessAtTrigger = getActiveProcessName()
 
   try {
     saveProactiveAiLastTriggeredAt(triggeredAt)
-    const activeCharacter = getActiveGeminiLiveCharacter()
     const prompts: Record<ProactiveKind, string> = {
       idle: `The user has been quiet for 10 minutes and the foreground app is ${activeApp}. Gently start a natural conversation or offer help without assuming what is on screen.`,
       'vscode-to-chrome': 'The user switched from VS Code to Chrome. Casually ask if they are taking a break or researching something; do not assume why.',
@@ -329,34 +311,8 @@ async function runProactiveTrigger(
       `Use the recent conversation to avoid repeating an already answered question. ` +
       `${context}]`
     const sentToLiveChat = sendGeminiLiveProactivePrompt(internalPrompt)
-      || sendOpenAILiveProactivePrompt(internalPrompt)
     if (sentToLiveChat) {
       if (kind === 'high-ram') armRamCleanupConfirmation(Date.now(), protectedProcessAtTrigger)
-      return
-    }
-
-    const text = await chatSession.generateProactiveMessage(internalPrompt, activeCharacter)
-    if (!text || !getProactiveAiEnabled() || activeDesktopUserId !== accountId) return
-
-    let audioBase64: string | undefined
-    try {
-      if (getGeminiKey()) {
-        audioBase64 = await geminiTextToSpeech(text, activeCharacter === 'boy' ? 'Puck' : 'Aoede')
-      }
-    } catch (error) {
-      console.warn('[Proactive AI] Character-voice synthesis failed; the chat will use local speech:', sanitizeApiKeyText(error))
-    }
-
-    if (!getProactiveAiEnabled() || activeDesktopUserId !== accountId) return
-    if (kind === 'high-ram') armRamCleanupConfirmation(Date.now(), protectedProcessAtTrigger)
-    await chatSession.recordLiveMessage('assistant', text)
-    if (win && !win.isDestroyed()) {
-      win.webContents.send('chat:proactive-message', {
-        text,
-        character: activeCharacter,
-        audioBase64,
-        sampleRate: 24_000,
-      })
     }
   } catch (error) {
     console.error('[Proactive AI] Could not generate a proactive message:', sanitizeApiKeyText(error))
@@ -680,34 +636,6 @@ function createDesktopTaskLifecycle(sender: WebContents): DesktopTaskLifecycle {
   return { reportProgress, finish }
 }
 
-async function withDesktopTaskLifecycle<T>(
-  sender: WebContents,
-  run: (reportProgress: (progress: DesktopTaskProgress) => void | Promise<void>) => Promise<T>,
-): Promise<T> {
-  const lifecycle = createDesktopTaskLifecycle(sender)
-  try {
-    return await run(lifecycle.reportProgress)
-  } finally {
-    await lifecycle.finish()
-  }
-}
-
-function emitChatAcknowledgment(
-  sender: WebContents,
-  text: string,
-  requiresPlayback: boolean,
-): Promise<void> {
-  const id = randomUUID()
-  return new Promise((resolve) => {
-    const timeout = setTimeout(() => {
-      pendingChatAcknowledgments.delete(id)
-      console.warn('[Chat] Acknowledgment was not confirmed; continuing with the command')
-      resolve()
-    }, 15_000)
-    pendingChatAcknowledgments.set(id, { senderId: sender.id, resolve, timeout })
-    sender.send('chat:acknowledgment', { id, text, requiresPlayback })
-  })
-}
 let setCurrentDeviceOffline: (() => Promise<void>) | null = null
 let allowQuitAfterOfflineSync = false
 
@@ -722,6 +650,9 @@ app.on('before-quit', (event) => {
   }
   stopBackspaceMonitor()
   stopGeminiLiveVoiceChat()
+  void disconnectAgentMouseMcp().catch((error: unknown) => {
+    console.error('[AgentMouse MCP] Could not disconnect cleanly:', error)
+  })
   stopTarsierMcp()
   stopInteractiveTerminal()
   if (allowQuitAfterOfflineSync || !setCurrentDeviceOffline) return
@@ -1375,65 +1306,18 @@ async function ensureEmailMonitor(): Promise<EmailMonitor> {
 }
 
 let webVoiceSessionActive = false
-
-function createBrowserToolExecutor(conversationId: string) {
-  const actionMap: Record<string, string> = {
-    browser_navigate: 'tabs',
-    browser_snapshot: 'snapshot',
-    browser_find: 'find',
-    browser_read: 'read',
-    browser_click: 'click',
-    browser_set: 'set',
-    browser_fill_form: 'fill_form',
-    browser_type: 'type',
-    browser_press: 'press',
-    browser_hover: 'hover',
-    browser_scroll: 'scroll',
-    browser_wait: 'wait',
-    browser_handle_dialog: 'handle_dialog',
-    browser_tabs: 'tabs',
-    browser_context: 'browser-context',
-    browser_ask_user: 'ask_user',
-    select_dropdown: 'select-dropdown',
-  }
-
-  return async (toolName: string, args: Record<string, unknown>): Promise<string> => {
-    if (!nativeHost) throw new Error('Jarvis Web Agent is not ready.')
-    if (nativeHost.isEnabled() && nativeHost.status !== 'connected' && nativeHost.status !== 'working') {
-      try {
-        await nativeHost.connectIfEnabled()
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        throw new Error(
-          `Jarvis Web Agent could not reconnect. Reopen or re-enable it in Settings, then try again. ${reason}`,
-        )
-      }
-    }
-    if (nativeHost.status !== 'connected' && nativeHost.status !== 'working') {
-      throw new Error(
-        nativeHost.isEnabled()
-          ? 'Jarvis Web Agent is not connected. Reconnect it in Settings or reopen the selected browser, then try again.'
-          : 'Enable the Jarvis Web Agent for Chrome or Edge in Settings, then try again.',
-      )
-    }
-    const action = actionMap[toolName]
-    if (!action) throw new Error(`Unsupported browser tool: ${toolName}`)
-    const actionArgs = toolName === 'browser_navigate' ? { action: 'open', url: args.url } : args
-    const result = await nativeHost.executeBrowserAction(conversationId, action, actionArgs)
-    return typeof result === 'string' ? result : JSON.stringify(result)
-  }
-}
+const liveWebAgentExecutors = new Map<
+  string,
+  ReturnType<typeof createLiveWebAgentExecutor>
+>()
 
 function toWebVoiceEvent(event: VoiceChatEvent): Record<string, unknown> | null {
   if (event.type === 'status') {
-    const status =
-      event.status === 'idle'
-        ? 'disconnected'
-        : event.status === 'fallback'
-          ? 'reconnecting'
-          : event.status === 'connecting'
-            ? 'connecting'
-            : 'connected'
+    const status = event.status === 'idle'
+      ? 'disconnected'
+      : event.status === 'connecting'
+        ? 'connecting'
+        : 'connected'
     return { type: 'status', status }
   }
   if (event.type === 'transcription') {
@@ -1457,34 +1341,29 @@ async function startLiveVoiceChat(
   requestedConversationId?: string,
 ): Promise<void> {
   const desktopTaskLifecycle = createDesktopTaskLifecycle(sender)
-  let webAgentConversationId: string | null = null
   try {
     await chatSession.waitForAccountRestore()
-    if (!chatSession.hasActiveAccount()) throw new Error('Log in before starting Live Chat.')
-    const browserConversationId = requestedConversationId ?? randomUUID()
-    webAgentConversationId = browserConversationId
-    const browserToolExecutor = createBrowserToolExecutor(browserConversationId)
-    const webAgentExecutor = createLiveWebAgentExecutor(
-      browserConversationId,
-      {
-        handleWebChatSend: (input) =>
-          webPortModulePromise.then((webPort) => webPort.handleWebChatSend(input)),
-        handleWebAgentContinue: (input) =>
-          webPortModulePromise.then((webPort) => webPort.handleWebAgentContinue(input)),
-      },
-      (response) => {
-        if (sender.isDestroyed()) return
-        sender.send('web-agent:auto-continued', {
-          conversationId: browserConversationId,
-          response,
-        })
-      },
-    )
-    liveVoiceWebAgentExecutors.set(browserConversationId, webAgentExecutor)
-    if (nativeHost?.isEnabled()) {
-      void nativeHost.connectIfEnabled().catch((error: unknown) => {
-        console.warn('[web-agent] Could not reconnect before Live Chat.', error)
-      })
+    if (!chatSession.hasActiveAccount()) throw new Error('Log in before starting Gemini Live.')
+    const webAgentConversationId = resolveLiveVoiceConversationId(requestedConversationId)
+    const webPort = await webPortModulePromise
+    let liveWebAgentExecutor = liveWebAgentExecutors.get(webAgentConversationId)
+    if (!liveWebAgentExecutor) {
+      liveWebAgentExecutor = createLiveWebAgentExecutor(
+        webAgentConversationId,
+        {
+          handleWebChatSend: webPort.handleWebChatSend,
+          handleWebAgentContinue: webPort.handleWebAgentContinue,
+        },
+        (response) => {
+          if (!sender.isDestroyed() && response.interaction) {
+            sender.send('web-agent:auto-continued', {
+              conversationId: webAgentConversationId,
+              response,
+            })
+          }
+        },
+      )
+      liveWebAgentExecutors.set(webAgentConversationId, liveWebAgentExecutor)
     }
     const emit = (voiceEvent: VoiceChatEvent) => {
       if (sender.isDestroyed()) return
@@ -1494,13 +1373,47 @@ async function startLiveVoiceChat(
         voiceEvent.status === 'idle'
       ) {
         webVoiceSessionActive = false
-        liveVoiceWebAgentExecutors.delete(browserConversationId)
+      }
+      if (voiceEvent.type === 'status' && voiceEvent.status === 'idle') {
+        liveWebAgentExecutors.delete(webAgentConversationId)
       }
       const event =
         eventChannel === 'voice:event' ? toWebVoiceEvent(voiceEvent) : voiceEvent
       if (event) sender.send(eventChannel, event)
     }
     const executeLiveTool = (toolName: string, args: Record<string, unknown>, userMessage: string) => {
+      if (toolName.startsWith('gmail_')) return executeLiveGmailTool(toolName, args)
+      if (
+        toolName === LIVE_WEB_AGENT_TASK_TOOL_NAME ||
+        toolName === LIVE_WEB_AGENT_CONTINUE_TOOL_NAME
+      ) {
+        return liveWebAgentExecutor.execute(toolName, args, userMessage)
+      }
+      if (
+        toolName.startsWith('pointer_') &&
+        (isLikelyWebAgentRequest(userMessage) || liveWebAgentExecutor.hasPendingTask())
+      ) {
+        return Promise.resolve(
+          'This is a Web Agent task. Do not use AgentMouse MCP; call web_agent_task or web_agent_continue and let the browser extension handle the page.'
+        )
+      }
+      if (toolName.startsWith('pointer_')) {
+        return connectAgentMouseMcp()
+          .then(() => startAgentMouseController())
+          .then(() =>
+            executeToolWithProgress(
+              toolName,
+              args,
+              userMessage,
+              desktopTaskLifecycle.reportProgress,
+            )
+          )
+      }
+      if (toolName.startsWith('browser_') || toolName === 'select_dropdown') {
+        return Promise.resolve(
+          'Use web_agent_task for website work; the Jarvis Web Agent extension handles browser actions.'
+        )
+      }
       const browserAppRequest = getBrowserAppControlRequest(userMessage)
       if (browserAppRequest) {
         return executeToolWithProgress(
@@ -1510,43 +1423,24 @@ async function startLiveVoiceChat(
           desktopTaskLifecycle.reportProgress,
         )
       }
-      if (toolName === LIVE_WEB_AGENT_TASK_TOOL_NAME || toolName === LIVE_WEB_AGENT_CONTINUE_TOOL_NAME) {
-        return webAgentExecutor.execute(toolName, args, userMessage)
-      }
-      const webAgentTask = getWebAgentTaskForToolCall(toolName, args, userMessage)
-      if (webAgentTask) {
-        return webAgentExecutor.execute(
-          LIVE_WEB_AGENT_TASK_TOOL_NAME,
-          { task: webAgentTask },
-          webAgentTask,
-        )
-      }
       return executeToolWithProgress(
         toolName,
         args,
         userMessage,
         desktopTaskLifecycle.reportProgress,
-        browserToolExecutor,
       )
     }
-    const provider = getChatProvider()
-    if (provider === 'openai') {
-      const key = getOpenAIKey()
-      if (!key) throw new Error('No OpenAI API key configured.')
-      await startOpenAILiveVoiceChat(key, emit, executeLiveTool, desktopTaskLifecycle.finish)
-    } else if (provider === 'gemini') {
+    if (!getGeminiKey()) throw new Error('Save a Gemini API key before using Gemini Live.')
+    if (!isGeminiLiveVoiceChatActive()) {
       await startGeminiLiveVoiceChat(
         emit,
         executeLiveTool,
         desktopTaskLifecycle.finish,
         getLiveCharacterNames(),
       )
-    } else {
-      throw new Error('Save a Gemini or OpenAI API key before starting Live Chat.')
     }
     if (eventChannel === 'voice:event') webVoiceSessionActive = true
   } catch (error) {
-    if (webAgentConversationId) liveVoiceWebAgentExecutors.delete(webAgentConversationId)
     if (eventChannel === 'voice:event') webVoiceSessionActive = false
     await desktopTaskLifecycle.finish()
     throw error
@@ -1559,6 +1453,71 @@ function resolveLiveVoiceConversationId(value: unknown): string {
     throw new Error('Invalid Live Voice conversation identifier.')
   }
   return value
+}
+
+async function sendTextThroughLive(
+  sender: WebContents,
+  message: string,
+  conversationId?: string,
+  frame?: { source: 'screen'; data: string },
+): Promise<{ text: string; live: true }> {
+  await startLiveVoiceChat(sender, 'chat:voice-event', conversationId)
+  sendGeminiLiveText(message, frame)
+  return { text: '', live: true }
+}
+
+function requiredLiveToolText(args: Record<string, unknown>, key: string): string {
+  const value = args[key]
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new Error(`The ${key} argument is required.`)
+  }
+  return value.trim()
+}
+
+async function executeLiveGmailTool(
+  toolName: string,
+  args: Record<string, unknown>,
+): Promise<string> {
+  const userId = activeDesktopUserId
+  if (!userId) throw new Error('Log in before using Gmail tools.')
+  const threadId = args.threadId === undefined
+    ? undefined
+    : requiredLiveToolText(args, 'threadId')
+
+  switch (toolName) {
+    case 'gmail_list_unread': {
+      const maxResults = args.maxResults === undefined ? 10 : args.maxResults
+      if (typeof maxResults !== 'number') throw new Error('maxResults must be a number from 1 to 50.')
+      return JSON.stringify(await gmailListUnread(userId, maxResults))
+    }
+    case 'gmail_read_message':
+      return JSON.stringify(await gmailReadMessage(userId, requiredLiveToolText(args, 'messageId')))
+    case 'gmail_mark_read':
+      await gmailMarkRead(userId, requiredLiveToolText(args, 'messageId'))
+      return 'Gmail message marked as read.'
+    case 'gmail_create_draft':
+      return JSON.stringify(await gmailCreateDraft(
+        userId,
+        requiredLiveToolText(args, 'to'),
+        requiredLiveToolText(args, 'subject'),
+        requiredLiveToolText(args, 'body'),
+        threadId,
+      ))
+    case 'gmail_update_draft':
+      await gmailUpdateDraft(
+        userId,
+        requiredLiveToolText(args, 'draftId'),
+        requiredLiveToolText(args, 'to'),
+        requiredLiveToolText(args, 'subject'),
+        requiredLiveToolText(args, 'body'),
+        threadId,
+      )
+      return 'Gmail draft updated.'
+    case 'gmail_send_draft':
+      return JSON.stringify(await gmailSendReply(userId, requiredLiveToolText(args, 'draftId')))
+    default:
+      throw new Error(`Unsupported Gmail tool: ${toolName}`)
+  }
 }
 
 function assertApiKeySyncRequest(event: IpcMainInvokeEvent): void {
@@ -1686,21 +1645,16 @@ function registerIpcHandlers() {
   })
   ipcMain.handle('web-agent:continue', async (event, input: unknown) => {
     if (event.sender !== win?.webContents) throw new Error('Unauthorized browser continuation request.')
-    const response: ChatResponse = await (await webPortModulePromise).handleWebAgentContinue(input)
-    if (
-      input &&
-      typeof input === 'object' &&
-      'conversationId' in input &&
-      typeof input.conversationId === 'string'
-    ) {
-      liveVoiceWebAgentExecutors.get(input.conversationId)?.observeExternalResponse(response)
+    const webPort = await webPortModulePromise
+    return webPort.handleWebAgentContinue(input)
+  })
+  ipcMain.handle('web-agent:stop', async (_event, conversationId: unknown) => {
+    const webPort = await webPortModulePromise
+    const response = webPort.handleWebAgentStop(conversationId)
+    if (typeof conversationId === 'string') {
+      liveWebAgentExecutors.get(conversationId)?.reset()
     }
     return response
-  })
-  ipcMain.handle('web-agent:stop', (_event, conversationId: unknown) => {
-    if (typeof conversationId !== 'string') throw new Error('Invalid browser conversation identifier.')
-    liveVoiceWebAgentExecutors.get(conversationId)?.reset()
-    return webPortModulePromise.then((webPort) => webPort.handleWebAgentStop(conversationId))
   })
   ipcMain.handle('web-agent:prompt-answer', async (_event, input: unknown) => {
     if (!nativeHost) throw new Error('The Jarvis Web Agent native host is not ready.')
@@ -1708,7 +1662,6 @@ function registerIpcHandlers() {
     const request = input as Record<string, unknown>
     if (typeof request.promptId !== 'string') throw new Error('Invalid browser prompt identifier.')
     await nativeHost.answerPrompt(request.promptId, request.answer)
-    for (const executor of liveVoiceWebAgentExecutors.values()) executor.observePromptAnswer()
   })
   ipcMain.handle('toggle-ai-terminal', (event, visible: unknown) => {
     if (event.sender !== win?.webContents || typeof visible !== 'boolean') {
@@ -1777,16 +1730,6 @@ function registerIpcHandlers() {
     return true
   })
 
-  ipcMain.on('chat:acknowledgment-played', (event, id: unknown) => {
-    if (typeof id !== 'string') return
-    const pending = pendingChatAcknowledgments.get(id)
-    if (!pending || pending.senderId !== event.sender.id) return
-
-    clearTimeout(pending.timeout)
-    pendingChatAcknowledgments.delete(id)
-    pending.resolve()
-  })
-
   ipcMain.handle('push:test', () => sendTestPushNotification())
 
   ipcMain.handle('auth:google-system-browser', async (event, value: unknown) => {
@@ -1803,14 +1746,12 @@ function registerIpcHandlers() {
     notifyApiKeyConfigurationsChanged()
     resetGeminiModelCooldowns()
     stopGeminiLiveVoiceChat()
-    stopOpenAILiveVoiceChat()
     return true
   })
   ipcMain.handle('config:save-openai-key', (_e, key: string) => {
     saveOpenAIKey(key)
     notifyApiKeyConfigurationsChanged()
     stopGeminiLiveVoiceChat()
-    stopOpenAILiveVoiceChat()
     return true
   })
   ipcMain.handle('config:openai-configured', () => hasOpenAIApiKey())
@@ -1837,7 +1778,6 @@ function registerIpcHandlers() {
     if (updated.active) {
       resetGeminiModelCooldowns()
       stopGeminiLiveVoiceChat()
-      stopOpenAILiveVoiceChat()
     }
     return updated
   })
@@ -1862,7 +1802,6 @@ function registerIpcHandlers() {
     notifyApiKeyConfigurationsChanged()
     resetGeminiModelCooldowns()
     stopGeminiLiveVoiceChat()
-    stopOpenAILiveVoiceChat()
     return activated
   })
   ipcMain.handle('config:gemini-remove', (_event, id: string) => {
@@ -1872,11 +1811,10 @@ function registerIpcHandlers() {
     if (wasActive) {
       resetGeminiModelCooldowns()
       stopGeminiLiveVoiceChat()
-      stopOpenAILiveVoiceChat()
     }
     return true
   })
-  ipcMain.handle('config:get-chat-provider', () => getChatProvider())
+  ipcMain.handle('config:get-chat-provider', () => 'gemini')
   ipcMain.handle('api-key-sync:state', (event) => {
     assertApiKeySyncRequest(event)
     return getApiKeySyncState()
@@ -1906,7 +1844,6 @@ function registerIpcHandlers() {
       restoreApiKeySyncSnapshot(snapshot)
       cacheApiKeySyncPassphrase(passphrase)
       stopGeminiLiveVoiceChat()
-      stopOpenAILiveVoiceChat()
       return { configured: isConfigured() }
     },
   )
@@ -1917,7 +1854,6 @@ function registerIpcHandlers() {
     const snapshot = await decryptApiKeySyncSnapshot(encrypted, passphrase)
     restoreApiKeySyncSnapshot(snapshot)
     stopGeminiLiveVoiceChat()
-    stopOpenAILiveVoiceChat()
     return { configured: isConfigured() }
   })
   ipcMain.handle('config:get-assistant-name', () => getAssistantName())
@@ -1939,8 +1875,6 @@ function registerIpcHandlers() {
     BrowserWindow.getAllWindows().forEach(w => { w.webContents.send('download:progress', data) })
   })
 
-  ipcMain.handle('config:get-tts-text-chat', () => getTtsInTextChat())
-  ipcMain.handle('config:save-tts-text-chat', (_e, enabled: boolean) => { saveTtsInTextChat(enabled); return true })
   ipcMain.handle('config:get-proactive-ai', () => getProactiveAiEnabled())
   ipcMain.handle('config:save-proactive-ai', (_e, enabled: unknown) => {
     if (typeof enabled !== 'boolean') throw new Error('Proactive AI setting must be a boolean.')
@@ -1983,68 +1917,15 @@ function registerIpcHandlers() {
       ? payload
       : payload.turns?.filter((turn) => turn.role === 'user').slice(-1)[0]?.text ?? ''
     const conversationId = typeof payload === 'string' ? '' : payload.conversationId ?? ''
-    const requestId = typeof payload === 'string' ? '' : payload.streamId ?? ''
     const ramCleanupApproved = approveRamCleanupForReply(message)
-    setBrowserToolExecutor(null)
     try {
-      const browserAppRequest = getBrowserAppControlRequest(message)
-      if (browserAppRequest) {
-        const result = await withDesktopTaskLifecycle(event.sender, (reportProgress) =>
-          executeToolWithProgress(
-            browserAppRequest.toolName,
-            { app_name: browserAppRequest.appName },
-            message,
-            reportProgress,
-          ))
-        return { text: result }
-      }
-      if (isLikelyWebAgentRequest(message)) {
-        if (!nativeHost) throw new Error('The Jarvis Web Agent native host is not ready.')
-        if (nativeHost.isEnabled()) await nativeHost.connectIfEnabled()
-        if (nativeHost.status !== 'connected' && nativeHost.status !== 'working') {
-          throw new Error('Enable the Jarvis Web Agent for Chrome or Edge in Settings, then try again.')
-        }
-        const webRequest =
-          typeof payload === 'string'
-            ? { conversationId: randomUUID(), turns: [{ role: 'user' as const, text: payload }] }
-            : {
-                conversationId: payload.conversationId ?? randomUUID(),
-                turns: payload.turns?.length
-                  ? payload.turns
-                  : [{ role: 'user' as const, text: message }]
-              }
-        return (await webPortModulePromise).handleWebChatSend(webRequest)
-      }
-      const chatMessage = message
-      if (
-        nativeHost &&
-        (nativeHost.isEnabled() ||
-          nativeHost.status === 'connected' ||
-          nativeHost.status === 'working')
-      ) {
-        if (nativeHost.isEnabled()) await nativeHost.connectIfEnabled()
-        if (nativeHost.status !== 'connected' && nativeHost.status !== 'working') {
-          throw new Error('Jarvis Web Agent is not connected. Open/enable the browser extension and try again.')
-        }
-        const conversationIdForBrowser =
-          conversationId && /^[a-f0-9-]{36}$/i.test(conversationId)
-            ? conversationId
-            : randomUUID()
-        setBrowserToolExecutor(createBrowserToolExecutor(conversationIdForBrowser))
-      } else {
-        setBrowserToolExecutor(null)
-      }
-      const response = await withDesktopTaskLifecycle(event.sender, (reportProgress) =>
-        chatSession.sendStream(
-          chatMessage,
-          (chunk, done) => {
-            if (chunk) event.sender.send('chat:stream', { conversationId, requestId, text: chunk, done })
-          },
-          reportProgress,
-        ))
-      return typeof response === 'string' ? { text: response } : response
+      if (!message.trim()) throw new Error('A message is required.')
+      return await sendTextThroughLive(
+        event.sender,
+        message,
+        conversationId ? resolveLiveVoiceConversationId(conversationId) : undefined,
+      )
     } finally {
-      setBrowserToolExecutor(null)
       if (ramCleanupApproved) clearRamCleanupConfirmation()
     }
   })
@@ -2054,13 +1935,7 @@ function registerIpcHandlers() {
     const frame = parseVisionFrame(source, data)
     const ramCleanupApproved = approveRamCleanupForReply(message)
     try {
-      return await withDesktopTaskLifecycle(event.sender, (reportProgress) =>
-        chatSession.send(
-          message,
-          (ackText) => emitChatAcknowledgment(event.sender, ackText, false),
-          frame,
-          reportProgress,
-        ))
+      return await sendTextThroughLive(event.sender, message, undefined, frame)
     } finally {
       if (ramCleanupApproved) clearRamCleanupConfirmation()
     }
@@ -2071,12 +1946,8 @@ function registerIpcHandlers() {
   ipcMain.handle('chat:send-stream', async (event, message: string) => {
     const ramCleanupApproved = approveRamCleanupForReply(message)
     try {
-      return await withDesktopTaskLifecycle(event.sender, (reportProgress) =>
-        chatSession.sendStream(
-          message,
-          (chunk, done) => { event.sender.send('chat:chunk', { chunk, done }) },
-          reportProgress,
-        ))
+      if (typeof message !== 'string' || !message.trim()) throw new Error('A message is required.')
+      return await sendTextThroughLive(event.sender, message)
     } finally {
       if (ramCleanupApproved) clearRamCleanupConfirmation()
     }
@@ -2097,8 +1968,6 @@ function registerIpcHandlers() {
   })
   ipcMain.handle('chat:stop-voice', () => {
     stopGeminiLiveVoiceChat()
-    stopOpenAILiveVoiceChat()
-    liveVoiceWebAgentExecutors.clear()
     return { ok: true }
   })
   ipcMain.handle('chat:switch-character', async (event, text: unknown) => {
@@ -2114,7 +1983,6 @@ function registerIpcHandlers() {
       throw new Error('Invalid vision permission.')
     }
     setGeminiLiveVisionPermission(source, enabled)
-    setOpenAILiveVisionPermission(source, enabled)
   })
   ipcMain.handle('chat:vision-response', (event, requestId: unknown, source: unknown, frames: unknown, error: unknown) => {
     if (
@@ -2131,7 +1999,6 @@ function registerIpcHandlers() {
     if (typeof error === 'string' && error.trim()) {
       const result = { error: error.slice(0, 500) }
       return resolveGeminiLiveVisionRequest(requestId, source, result)
-        || resolveOpenAILiveVisionRequest(requestId, source, result)
     }
     if (!Array.isArray(frames) || frames.length < 1 || frames.length > 5) {
       throw new Error('Vision response must contain between 1 and 5 frames.')
@@ -2139,13 +2006,11 @@ function registerIpcHandlers() {
     const validatedFrames = frames.map((data) => parseVisionFrame(source, data).data)
     const result = { frames: validatedFrames }
     return resolveGeminiLiveVisionRequest(requestId, source, result)
-      || resolveOpenAILiveVisionRequest(requestId, source, result)
   })
   ipcMain.on('chat:voice-audio', (_event, audio: ArrayBuffer) => {
     if (audio instanceof ArrayBuffer) {
       const pcmAudio = Buffer.from(audio)
       sendGeminiLiveMicrophoneAudio(pcmAudio)
-      sendOpenAILiveMicrophoneAudio(pcmAudio)
     }
   })
   ipcMain.handle('voice:start', async (event, conversationId: unknown) => {
@@ -2161,8 +2026,6 @@ function registerIpcHandlers() {
     if (event.sender !== win?.webContents) throw new Error('Unauthorized voice stop request.')
     webVoiceSessionActive = false
     stopGeminiLiveVoiceChat()
-    stopOpenAILiveVoiceChat()
-    liveVoiceWebAgentExecutors.clear()
     if (!event.sender.isDestroyed()) {
       event.sender.send('voice:event', { type: 'status', status: 'disconnected' })
     }
@@ -2199,39 +2062,22 @@ function registerIpcHandlers() {
       return
     }
     sendGeminiLiveMicrophoneAudio(pcmAudio)
-    sendOpenAILiveMicrophoneAudio(pcmAudio)
   })
   ipcMain.handle('chat:vision-frame', (event, source: unknown, data: unknown) => {
     if (event.sender !== win?.webContents) throw new Error('Unauthorized vision frame request.')
     const frame = parseVisionFrame(source, data)
-    if (getChatProvider() === 'openai') sendOpenAILiveVisionFrame(frame.source, frame.data)
-    else sendGeminiLiveVisionFrame(frame.source, frame.data)
+    sendGeminiLiveVisionFrame(frame.source, frame.data)
   })
 
-  ipcMain.handle('audio:to-text-stream', async (event, base64Audio, mimeType) => {
-    try {
-      const reply = await geminiAudioToTextStream(base64Audio, mimeType, (chunk) => { event.sender.send('audio:chunk', chunk) })
-      return { ok: true, reply }
-    } catch (e: unknown) { return { ok: false, error: sanitizeApiKeyText(e) } }
-  })
-
-  ipcMain.handle('tts:speak', async (_e, text: string, voice?: string) => {
-    try {
-      const audioBase64 = await geminiTextToSpeech(text, voice)
-      return { ok: true, audioBase64 }
-    } catch (e: unknown) { return { ok: false, error: sanitizeApiKeyText(e) } }
-  })
-
-  ipcMain.handle('gemini:text', async (_e, contents: any, tier: string = FAST) => await geminiText(contents, tier))
-  ipcMain.handle('gemini:json', async (_e, contents: any, tier: string = FAST) => await geminiJson(contents, tier))
   ipcMain.handle('gemini:test', async () => {
-    try { const reply = await geminiText('Reply with exactly: Hello from Gemini', FAST); return { ok: true, reply } }
-    catch (e: any) { return { ok: false, error: classifyGeminiApiError(e).message } }
+    const apiKey = getGeminiKey()
+    if (!apiKey) return { ok: false, error: 'Save a Gemini API key before testing Gemini Live.' }
+    try {
+      return { ok: true, reply: await testGeminiApiKey(apiKey) }
+    } catch (error) {
+      return { ok: false, error: classifyGeminiApiError(error, apiKey).message }
+    }
   })
-
-  ipcMain.handle('llm:provider', () => getLlmProvider())
-  ipcMain.handle('llm:text', async (_e, prompt: string, system?: string) => await callLlmText(prompt, system || null))
-  ipcMain.handle('llm:chat', async (_e, messages: any[], tools?: any[]) => await callLlm(messages, tools || null))
 
   ipcMain.handle('memory:load', async () => { await chatSession.waitForAccountRestore(); return loadMemory() })
   ipcMain.handle('memory:update', async (_e, update: Record<string, any>) => {
@@ -2310,7 +2156,6 @@ function registerIpcHandlers() {
 
     if (!nextUserId || previousUserId !== nextUserId) {
       stopGeminiLiveVoiceChat()
-      stopOpenAILiveVoiceChat()
     }
     chatSession.setAccount(nextUserId)
     setConfigAccount(nextUserId)

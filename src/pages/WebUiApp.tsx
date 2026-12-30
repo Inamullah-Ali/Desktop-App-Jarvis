@@ -57,7 +57,7 @@ function taskStatusLabel(status: TaskStatus): string {
     case 'completed':
       return 'Completed'
     case 'stopped':
-      return 'Stopped'
+      return 'Cancelled'
     default:
       return ''
   }
@@ -300,6 +300,7 @@ function App(): React.JSX.Element {
   const activeTaskIdRef = useRef<string | null>(null)
   const voiceActiveRef = useRef(false)
   const voiceStartingRef = useRef(false)
+  const pendingTypedTranscriptsRef = useRef(new Map<string, number>())
   const voiceSessionGenerationRef = useRef(0)
   const voiceStreamRef = useRef<MediaStream | null>(null)
   const voiceContextRef = useRef<AudioContext | null>(null)
@@ -419,17 +420,24 @@ function App(): React.JSX.Element {
         setVoiceStatus('Voice is off')
         stopVoiceAudio()
       } else {
-        voiceActiveRef.current = event.status !== 'fallback'
+        if (!voiceActiveRef.current && !voiceStartingRef.current) return
+        voiceActiveRef.current = true
         setVoiceActive(true)
         setVoiceStatus({
           connecting: 'Connecting to voice chat',
           listening: 'Listening',
           speaking: 'Jarvis is speaking',
-          fallback: 'Voice chat fallback'
         }[event.status])
-        if (event.status === 'fallback') stopVoiceMicrophone()
       }
     } else if (event.type === 'transcription') {
+      if (event.role === 'user') {
+        const expiresAt = pendingTypedTranscriptsRef.current.get(event.text)
+        if (expiresAt && expiresAt > Date.now()) {
+          pendingTypedTranscriptsRef.current.delete(event.text)
+          return
+        }
+        pendingTypedTranscriptsRef.current.delete(event.text)
+      }
       setMessages((current) => [...current, {
         id: crypto.randomUUID(),
         role: event.role,
@@ -619,7 +627,7 @@ function App(): React.JSX.Element {
       )
     })
     const unsubscribeAutoContinue = api.onWebAgentAutoContinue((conversationId, response) => {
-      if (conversationId !== conversationIdRef.current) return
+      if (conversationId !== conversationIdRef.current || !response.interaction) return
       setMessages((current) => [
         ...current.map((message) =>
           message.interaction ? { ...message, interaction: undefined } : message
@@ -627,13 +635,13 @@ function App(): React.JSX.Element {
         {
           id: crypto.randomUUID(),
           role: 'assistant',
-          text: response.text,
+          text: '',
           taskId: activeTaskIdRef.current ?? undefined,
-          isStep: response.interaction !== undefined,
+          isStep: true,
           interaction: response.interaction
         }
       ])
-      setTaskStatus(response.interaction ? 'waiting_for_input' : 'idle')
+      setTaskStatus('waiting_for_input')
     })
     void api
       .getWebAgentStatus()
@@ -802,6 +810,11 @@ function App(): React.JSX.Element {
     setBusy(true)
     setTaskStatus('working')
     try {
+      pendingTypedTranscriptsRef.current.set(text, Date.now() + 30_000)
+      if (!voiceContextRef.current || voiceContextRef.current.state === 'closed') {
+        voiceContextRef.current = new AudioContext({ sampleRate: 24_000 })
+      }
+      if (voiceContextRef.current.state === 'suspended') void voiceContextRef.current.resume()
       const history = conversation.slice(-40).map((message) => ({
         role: message.role === 'assistant' ? ('model' as const) : ('user' as const),
         text: message.text
@@ -971,7 +984,7 @@ function App(): React.JSX.Element {
     }
   }
 
-  async function stopWebTask(): Promise<void> {
+  async function cancelWebTask(): Promise<void> {
     const requestId = activeRequestRef.current
     const pendingMessage = messages.find((message) => message.interaction !== undefined)
     if (pendingMessage?.interaction?.type === 'whatsapp_recipient_choice') {
@@ -988,7 +1001,7 @@ function App(): React.JSX.Element {
       ...current.map((message) =>
         message.taskId === taskId ? { ...message, interaction: undefined } : message
       ),
-      { id: crypto.randomUUID(), role: 'assistant', text: 'Task stopped by user', taskId }
+      { id: crypto.randomUUID(), role: 'assistant', text: 'Task cancelled by user', taskId }
     ])
     try {
       await window.api.stopWebAgent(conversationIdRef.current)
@@ -1862,7 +1875,7 @@ function App(): React.JSX.Element {
         <div className="message-avatar">{message.role === 'assistant' ? 'J' : 'Y'}</div>
         <div className="message-content">
           <div className="message-label">{message.role === 'assistant' ? 'JARVIS' : 'YOU'}</div>
-          <p>{message.text}</p>
+          {message.text && <p>{message.text}</p>}
           {message.interaction?.type === 'user_input_required' && (
             <section aria-label="Website input required" className="interaction-card">
               <div className="interaction-card-heading">
@@ -2611,10 +2624,10 @@ function App(): React.JSX.Element {
                 {(busy || hasPendingInteraction) && (
                   <button
                     className="task-stop-button"
-                    onClick={() => void stopWebTask()}
+                      onClick={() => void cancelWebTask()}
                     type="button"
                   >
-                    Stop
+                      Cancel
                   </button>
                 )}
               </div>

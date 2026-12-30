@@ -55,7 +55,53 @@ export function isDarazOrdersRequest(request: string): boolean {
   return true
 }
 
-function isDarazOrderIndexUrl(value: string): boolean {
+export function requestsOrderData(request: string): boolean {
+  return (
+    /\b(?:all|every|list|details?|status|track(?:ing)?|show|tell|find|get|pull|fetch|retrieve|collect|extract|summari[sz]e|excel|spreadsheet|xlsx|workbook|export|download|new|recent|latest)\b/i.test(
+      request
+    ) ||
+    /\b(?:sab|sare|saare|tamam|naye|nayi|batao|btao|dikhao)\b|\bnikal(?:o|na|(?:\s+(?:do|ke|kar|kr))?)\b/i.test(
+      request
+    )
+  )
+}
+
+export function requestsOrderExtraction(request: string): boolean {
+  return /\b(?:nikal(?:o|na|(?:\s+(?:do|ke|kar|kr))?)|extract|pull|fetch|retrieve|collect|get|find)\b/i.test(
+    request
+  )
+}
+
+export function requestsExcelExport(request: string): boolean {
+  const mentionsWorkbook = /\b(?:excel|spreadsheet|xlsx|workbook)\b/i.test(request)
+  const creationRequest =
+    /\b(?:make|create|build|generate|save|export|download|bana|banao|bna|bnao)\b/i.test(
+      request
+    )
+  return (
+    /\b(?:export|download)\b/i.test(request) ||
+    (mentionsWorkbook &&
+      creationRequest &&
+      !/\b(?:(?:ban|bna)\s+g(?:ai|ayi|aya|aye)|already\s+(?:saved|created|ready)|is\s+(?:it|the\s+file)\s+(?:ready|done|created))\b/i.test(
+        request
+      ))
+  )
+}
+
+export function requestsDarazOrderSpreadsheet(request: string): boolean {
+  return requestsExcelExport(request) || requestsOrderExtraction(request)
+}
+
+export function requestsWorkbookStatus(request: string): boolean {
+  return (
+    /\b(?:file|excel|spreadsheet|workbook)\b/i.test(request) &&
+    /\b(?:ban\s+g(?:ai|ayi|aya|aye)|bna\s+g(?:ai|ayi|aya|aye)|already|created|saved|ready|done|complete)\b/i.test(
+      request
+    )
+  )
+}
+
+export function isDarazOrdersPageUrl(value: string): boolean {
   try {
     const url = new URL(value)
     return (
@@ -72,7 +118,7 @@ export function applyDarazOrderNavigationPolicy(
   targetUrl: string,
   isInitialOpen: boolean
 ): DarazOrderNavigationDecision {
-  if (!isDarazOrdersRequest(request) || !isDarazOrderIndexUrl(targetUrl)) {
+  if (!isDarazOrdersRequest(request) || !isDarazOrdersPageUrl(targetUrl)) {
     return { type: 'allow', url: targetUrl }
   }
   if (!isInitialOpen) return { type: 'block' }

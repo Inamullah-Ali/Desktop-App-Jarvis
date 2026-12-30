@@ -89,8 +89,6 @@ interface JarvisAPI {
   saveVoice(v: string): Promise<boolean>
 
   // TTS in text chat
-  getTtsInTextChat(): Promise<boolean>
-  saveTtsInTextChat(enabled: boolean): Promise<boolean>
   getProactiveAiEnabled(): Promise<boolean>
   saveProactiveAiEnabled(enabled: boolean): Promise<boolean>
   onProactiveMessage(callback: (message: {
@@ -116,15 +114,8 @@ interface JarvisAPI {
   saveCommandPrefix(prefix: string): Promise<boolean>
   onCommandPrefixChanged(callback: (prefix: string) => void): () => void
 
-  // Gemini
-  geminiText(contents: any, tier?: string): Promise<string>
-  geminiJson(contents: any, tier?: string): Promise<any>
+  // Gemini Live
   geminiTest(): Promise<{ ok: boolean; reply?: string; error?: string }>
-
-  // Local LLM
-  llmProvider(): Promise<string>
-  llmText(prompt: string, system?: string): Promise<string>
-  llmChat(messages: any[], tools?: any[]): Promise<any>
 
   // System alerts
   onSystemAlert(callback: (data: { type: string; value: number; message: string }) => void): () => void
@@ -191,7 +182,7 @@ interface JarvisAPI {
   sendVoiceAudio(audio: ArrayBuffer): void
   sendVisionFrame(source: 'screen', imageBase64: string): Promise<void>
   onVoiceChatEvent(callback: (event:
-    | { type: 'status'; status: 'connecting' | 'listening' | 'speaking' | 'fallback' | 'idle' }
+    | { type: 'status'; status: 'connecting' | 'listening' | 'speaking' | 'idle' }
     | { type: 'active-character'; character: 'boy' | 'girl'; name: string }
     | { type: 'character-switch-error'; message: string }
     | { type: 'transcription'; role: 'user' | 'assistant'; text: string }
@@ -217,13 +208,6 @@ interface JarvisAPI {
     speedMB?: string | null
   }) => void): () => void
   cancelDownload?(id: string): Promise<void>
-
-  // Audio
-  audioToTextStream(base64Audio: string, mimeType: string): Promise<{ ok: boolean; reply?: string; error?: string }>
-  onAudioChunk(callback: (chunk: string) => void): () => void
-
-  // TTS
-  ttsSpeak(text: string, voice?: string): Promise<{ ok: boolean; audioBase64?: string; error?: string }>
 
   // Reminders
   onReminderFired(callback: (data: { id: string; text: string }) => void): () => void

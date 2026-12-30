@@ -56,6 +56,10 @@
     ],
     "extraResources": [
       {
+        "from": "agentmouse",
+        "to": "AgentMouse"
+      },
+      {
         "from": "bin",
         "to": "bin"
       }

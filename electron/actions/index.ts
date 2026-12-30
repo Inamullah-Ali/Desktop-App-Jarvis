@@ -168,14 +168,97 @@ export const BROWSER_AGENT_TOOLS = [
   { name: 'select_dropdown', description: 'Select a native dropdown option.', parameters: { type: 'OBJECT', properties: { ref: { type: 'STRING' }, name: { type: 'STRING' } } } },
 ] as const
 
+export const LIVE_GMAIL_TOOLS = [
+  {
+    name: 'gmail_list_unread',
+    description: 'List unread Gmail messages with sender, subject, and snippet.',
+    parameters: {
+      type: 'OBJECT',
+      properties: { maxResults: { type: 'NUMBER', description: 'Maximum number of messages, from 1 to 50.' } },
+    },
+  },
+  {
+    name: 'gmail_read_message',
+    description: 'Read a Gmail message by its exact message ID.',
+    parameters: {
+      type: 'OBJECT',
+      properties: { messageId: { type: 'STRING' } },
+      required: ['messageId'],
+    },
+  },
+  {
+    name: 'gmail_mark_read',
+    description: 'Mark a Gmail message as read by its exact message ID.',
+    parameters: {
+      type: 'OBJECT',
+      properties: { messageId: { type: 'STRING' } },
+      required: ['messageId'],
+    },
+  },
+  {
+    name: 'gmail_create_draft',
+    description: 'Create a Gmail draft. Do not send it unless the user explicitly asks to send.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        to: { type: 'STRING' },
+        subject: { type: 'STRING' },
+        body: { type: 'STRING' },
+        threadId: { type: 'STRING' },
+      },
+      required: ['to', 'subject', 'body'],
+    },
+  },
+  {
+    name: 'gmail_update_draft',
+    description: 'Update an existing Gmail draft by its exact draft ID.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        draftId: { type: 'STRING' },
+        to: { type: 'STRING' },
+        subject: { type: 'STRING' },
+        body: { type: 'STRING' },
+        threadId: { type: 'STRING' },
+      },
+      required: ['draftId', 'to', 'subject', 'body'],
+    },
+  },
+  {
+    name: 'gmail_send_draft',
+    description: 'Send a previously reviewed Gmail draft by its exact draft ID. Only send when the user explicitly asks.',
+    parameters: {
+      type: 'OBJECT',
+      properties: { draftId: { type: 'STRING' } },
+      required: ['draftId'],
+    },
+  },
+] as const
+
+export const LEGACY_DESKTOP_AUTOMATION_TOOLS = new Set([
+  'get_ui_tree',
+  'click_element',
+  'type_into_element',
+  'inspect_screen',
+  'click_at',
+  'type_text',
+  'press_key',
+  'scroll',
+  'wait',
+])
+
 export const GEMINI_LIVE_TOOLS = [
   ...ALL_TOOLS.filter(
     (tool) =>
+      !LEGACY_DESKTOP_AUTOMATION_TOOLS.has(tool.name) &&
       !isWebAgentRoutedToolName(tool.name) &&
+      tool.name !== 'youtube_search' &&
+      tool.name !== 'image_search' &&
       tool.name !== 'inspect_screen' &&
       tool.name !== 'export_daraz_orders_to_excel' &&
       tool.name !== 'export_visible_web_data_to_excel',
   ),
+  ...LIVE_GMAIL_TOOLS,
   ...LIVE_WEB_AGENT_TOOLS,
 ]
 

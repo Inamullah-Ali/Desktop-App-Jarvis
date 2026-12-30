@@ -3,6 +3,15 @@ export interface ConversationHistoryEntry {
   content: string
 }
 
+export function formatLiveConversationHistory(
+  history: readonly ConversationHistoryEntry[]
+): string[] {
+  return history.slice(-20).map((message) => {
+    const role = message.role === 'user' ? 'User' : 'Assistant'
+    return `${role}: ${message.content.trim().slice(-1_200)}`
+  })
+}
+
 const STANDALONE_GREETING =
   /^(?:(?:hi|hello|hey|heya|salam|salaam|assalamu alaikum|namaste|سلام|السلام علیکم|ہیلو)(?:\s+(?:jarvis|jarvice))?)(?:\s+(?:how are you|are you there|kaise hain|kya haal hai))?$/i
 

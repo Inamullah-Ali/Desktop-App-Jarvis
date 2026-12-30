@@ -1,11 +1,12 @@
 import { nowMillis } from '../../lib/date'
 import { GoogleGenAI, Modality, StartSensitivity, type FunctionDeclaration, type LiveServerMessage, type Session } from '@google/genai'
 import { GEMINI_LIVE_TOOLS } from '../actions'
+import { getLatestDarazOrdersFilePath } from '../actions/webAutomation'
 import { chatSession } from './chatSession'
+import { formatLiveConversationHistory } from './conversationContext'
 import { buildSystemPrompt } from './promptBuilder'
 import { formatCompleteMemoryForPrompt, loadMemory } from '../memory/memoryManager'
-import { getGeminiKey, getVoice, sanitizeApiKeyText } from './configManager'
-import { geminiTextToSpeech } from './tts'
+import { getGeminiKey, sanitizeApiKeyText } from './configManager'
 import { liveModels, noteLiveFailure } from './gemini'
 import { getAgentMouseFunctionDeclarations } from '../../src/main/mcpClient'
 
@@ -90,7 +91,7 @@ function mergeTranscriptText(current: string, incoming: string): string {
 }
 
 export type VoiceChatEvent =
-  | { type: 'status'; status: 'connecting' | 'listening' | 'speaking' | 'fallback' | 'idle' }
+  | { type: 'status'; status: 'connecting' | 'listening' | 'speaking' | 'idle' }
   | { type: 'active-character'; character: 'boy' | 'girl'; name: string }
   | { type: 'character-switch-error'; message: string }
   | { type: 'transcription'; role: 'user' | 'assistant'; text: string }
@@ -115,12 +116,11 @@ type LiveToolExecutor = (
 const LIVE_VISION_TOOLS = [
   {
     name: 'inspect_screen',
-    description: 'Capture shared screen frames for visual questions. Targeted coordinate lookup is an emergency fallback only after get_ui_tree explicitly returns an empty tree.',
+    description: 'Capture fresh shared-screen frames to answer a visual question. Analyze the attached frames directly; use AgentMouse tools for UI actions.',
     parameters: {
       type: 'OBJECT',
       properties: {
-        window_name: { type: 'STRING', description: 'Window name whose get_ui_tree result was explicitly empty.' },
-        query: { type: 'STRING', description: 'Visible UI element to locate in the emergency fallback.' },
+        query: { type: 'STRING', description: 'Optional visual question to answer from the captured frames.' },
       },
       required: [],
     },
@@ -143,7 +143,6 @@ class GeminiLiveVoiceChat {
   private stopped = false
   private failed = false
   private speaking = false
-  private fallbackActive = false
   private playbackEndsAt = 0
   private playbackTimer: NodeJS.Timeout | null = null
   private pendingInputTranscript = ''
@@ -173,6 +172,7 @@ class GeminiLiveVoiceChat {
     const apiKey = getGeminiKey()
     if (!apiKey) throw new Error('No Gemini API key configured')
     this.apiKey = apiKey
+    this.liveTranscriptHistory = formatLiveConversationHistory(chatSession.getHistory())
 
     this.emit({ type: 'status', status: 'connecting' })
     const connected = await this.connectSession(this.activeCharacter)
@@ -298,6 +298,10 @@ class GeminiLiveVoiceChat {
         (recentLiveHistory.length
           ? `\n\n[CURRENT LIVE CONVERSATION]\n${recentLiveHistory.join('\n')}`
           : '')
+    const latestDarazWorkbookPath = getLatestDarazOrdersFilePath()
+    const workbookContext = latestDarazWorkbookPath
+      ? `\n\n[LATEST DARAZ ORDERS WORKBOOK]\nA Daraz orders workbook was saved at: ${latestDarazWorkbookPath}. Do not claim it was never requested or created. Tell the user the workbook filename and that it is on the Desktop, but do not read the full local path aloud. Open it only if the user explicitly asks.`
+      : ''
     return buildSystemPrompt({
       deepResearchAvailable: false,
       liveVisionAvailable: true,
@@ -305,9 +309,9 @@ class GeminiLiveVoiceChat {
       activeCharacter: character,
     }) +
       conversationContext +
+      workbookContext +
       `\n\nYou are in a live voice conversation as ${characterName}. Keep spoken answers concise. Use available tools for desktop tasks. ` +
-      'Only inspect the screen when the user asks or it is needed, and only if screen sharing is enabled. ' +
-      '\nJarvis starts AgentMouse once at app startup with pointer_open({allowInput: true}); do not call it per task. For simple app-open-and-type tasks, make one pointer_batch call with launchTarget and all actions in steps, and screenshotAfter=false. Jarvis prepares the app target internally; do not call pointer_app or pointer_observe separately for this simple flow. Batch related UI actions, avoid observing after every action, and stop after at most 3 model rounds on simple tasks. Use only AgentMouse pointer_* tools; never use shell commands, legacy UI tools, or a browser extension. ' +
+      '\nUse only Gemini Live for every response; speak answers and rely on Live output transcription for the visible transcript. Jarvis connects to AgentMouse and calls pointer_open({allowInput: true}) automatically on the first desktop tool call; do not call it per task. For simple app-open-and-type tasks, make one pointer_batch call with launchTarget and all actions in steps, and screenshotAfter=false. Jarvis prepares the app target internally; do not call pointer_app or pointer_observe separately for this simple flow. Batch related UI actions, avoid observing after every action, and stop after at most 3 model rounds on simple tasks. Use AgentMouse pointer_* tools only for native desktop apps. For every website, browser, search, shopping, or online-account task, call web_agent_task with the complete original request and let the Jarvis Web Agent extension perform the whole task; do not answer that you cannot access the site without first trying. Continue paused extension tasks with web_agent_continue. Never use MCP pointer_* tools for browser pages, and never use direct search/browser tools instead of web_agent_task. Do not invoke an independent text-based Web Agent, shell commands, or legacy UI automation. When a user asks whether an earlier task or file is complete, use the supplied conversation history and saved workbook context; never claim the user did not request it. If the history shows a browser task was interrupted before a result, verify or continue that original task. For Daraz order retrieval, create a detailed Excel workbook from visible order data, then offer to open it. Never open a file without explicit confirmation. ' +
       '\nARTICLE READING: If the user asks you to read an article aloud, use AgentMouse pointer_observe or pointer_read_text to inspect the current browser page and provide a spoken, detailed summary. Do not falsely claim that website text cannot be accessed. Do not reproduce an entire third-party copyrighted article; offer a summary or a short excerpt instead. ' +
       '\nSOFTWARE DEVELOPMENT: Handle coding requests directly with available file and terminal tools. Work only in a project the user identified or authorized; inspect relevant files, make the requested changes, and run available checks. Never hand coding work to a background employee or claim a change or check succeeded without verifying it. If available tools cannot safely make or verify the change, explain that limitation clearly. ' +
       '\nLIVE VISION: When the enabled shared screen would materially help, you may request one frame without asking for each capture. ' +
@@ -320,7 +324,6 @@ class GeminiLiveVoiceChat {
     this.stopped = true
     this.discardWarmCharacterConnection()
     this.visionSource = null
-    this.fallbackActive = false
     this.visionPermissions.screen = false
     for (const [requestId, pending] of this.pendingVisionRequests) {
       clearTimeout(pending.timeout)
@@ -352,6 +355,23 @@ class GeminiLiveVoiceChat {
 
   sendMicrophoneAudio(audio: Buffer): void {
     this.sendAudio(audio)
+  }
+
+  sendText(text: string, frame?: { source: 'screen'; data: string }): void {
+    if (this.stopped || this.failed || !this.session) {
+      throw new Error('Start Gemini Live before sending a message.')
+    }
+    this.lastUserTranscript = text
+    this.awaitingResponse = true
+    try {
+      this.session.sendRealtimeInput({
+        text,
+        ...(frame ? { video: { data: frame.data, mimeType: 'image/jpeg' } } : {}),
+      })
+    } catch (error) {
+      void this.handleFailure(error)
+      throw error
+    }
   }
 
   sendProactivePrompt(prompt: string): boolean {
@@ -522,9 +542,7 @@ class GeminiLiveVoiceChat {
       const functionResponses = []
       for (const call of functionCalls ?? []) {
         if (!call.name) throw new Error('Gemini Live returned a tool call without a name')
-        const usesScreenAutomation = call.name === 'inspect_screen'
-          && typeof call.args?.query === 'string'
-        const visionResult = call.name === 'inspect_screen' && !usesScreenAutomation
+        const visionResult = call.name === 'inspect_screen'
           ? await this.inspectVision('screen')
           : null
         const result = visionResult
@@ -574,6 +592,9 @@ class GeminiLiveVoiceChat {
     this.failed = true
     const apiKey = this.apiKey ?? undefined
     const message = sanitizeApiKeyText(error, apiKey)
+    const failedModel = this.model
+    const shouldTryFallback = failedModel ? noteLiveFailure(failedModel, message) : false
+    let finalFailureMessage = `Gemini Live failed: ${message}`
     this.cleanup()
     try {
       await this.finishDesktopTask()
@@ -582,37 +603,35 @@ class GeminiLiveVoiceChat {
     }
 
     const pendingTranscript = this.pendingInputTranscript.trim()
-    const transcript = pendingTranscript
       || (this.awaitingResponse ? this.lastUserTranscript : '')
-    if (transcript) {
-      this.fallbackActive = true
-      this.emit({ type: 'status', status: 'fallback' })
+    if (shouldTryFallback && apiKey && !this.stopped) {
+      this.emit({ type: 'status', status: 'connecting' })
       try {
+        this.model = null
+        this.apiKey = apiKey
+        const connected = await this.connectSession(this.activeCharacter)
+        if (this.stopped) {
+          connected.session.close()
+          return
+        }
+        this.session = connected.session
+        this.model = connected.model
+        this.failed = false
         if (pendingTranscript) {
-          this.emit({ type: 'transcription', role: 'user', text: pendingTranscript })
+          this.pendingInputTranscript = ''
+          this.sendText(pendingTranscript)
         }
-        const reply = await chatSession.send(transcript)
-        const replyText = reply.text.trim()
-        if (replyText && !this.stopped) {
-          this.emit({ type: 'transcription', role: 'assistant', text: replyText })
-          const audioBase64 = await geminiTextToSpeech(replyText, getVoice())
-          if (!this.stopped) {
-            this.playAudio(Buffer.from(audioBase64, 'base64'))
-            if (this.speaking) return
-          }
-        }
+        this.emit({ type: 'status', status: 'listening' })
+        return
       } catch (fallbackError) {
-        const fallbackMessage = fallbackError instanceof Error
-          ? fallbackError.message
-          : String(fallbackError)
-        this.emit({ type: 'error', message: sanitizeApiKeyText(`Voice fallback failed: ${fallbackMessage}`, apiKey) })
+        const fallbackMessage = sanitizeApiKeyText(fallbackError, apiKey)
+        finalFailureMessage =
+          `Gemini Live failed on ${failedModel ?? 'the active model'} and the Live-only fallback could not connect: ${fallbackMessage}`
       }
-    } else {
-      this.emit({ type: 'error', message: `Gemini Live failed: ${message}` })
     }
 
     if (!this.stopped) {
-      this.fallbackActive = false
+      this.emit({ type: 'error', message: finalFailureMessage })
       this.emit({ type: 'status', status: 'idle' })
     }
     this.release()
@@ -881,18 +900,10 @@ class GeminiLiveVoiceChat {
         return
       }
       this.speaking = false
-      if (this.fallbackActive) this.finishFallback()
-      else if (!this.stopped && !this.failed) {
+      if (!this.stopped && !this.failed) {
         this.emit({ type: 'status', status: 'listening' })
       }
     }, Math.max(0, this.playbackEndsAt - now) + 60)
-  }
-
-  private finishFallback(): void {
-    if (!this.fallbackActive) return
-    this.fallbackActive = false
-    if (!this.stopped) this.emit({ type: 'status', status: 'idle' })
-    this.release()
   }
 
   private eventError(event: ErrorEvent): Error {
@@ -907,6 +918,18 @@ let lastActiveCharacter: Character = 'boy'
 
 export function getActiveGeminiLiveCharacter(): Character {
   return activeVoiceChat?.getActiveCharacter() ?? lastActiveCharacter
+}
+
+export function isGeminiLiveVoiceChatActive(): boolean {
+  return activeVoiceChat !== null
+}
+
+export function sendGeminiLiveText(
+  text: string,
+  frame?: { source: 'screen'; data: string },
+): void {
+  if (!activeVoiceChat) throw new Error('Start Gemini Live before sending a message.')
+  activeVoiceChat.sendText(text, frame)
 }
 
 export async function startGeminiLiveVoiceChat(

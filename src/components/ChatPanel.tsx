@@ -162,9 +162,7 @@ export default function ChatPanel() {
   const [adminRestartError, setAdminRestartError] = useState('')
   const [aiTerminalVisible, setAiTerminalVisible] = useState(false)
   const [aiTerminalError, setAiTerminalError] = useState('')
-  const [ttsEnabled, setTtsEnabled] = useState(false)
-  const [speaking, setSpeaking] = useState(false)
-  const [voiceChatStatus, setVoiceChatStatus] = useState<'idle' | 'connecting' | 'listening' | 'speaking' | 'fallback'>('idle')
+  const [voiceChatStatus, setVoiceChatStatus] = useState<'idle' | 'connecting' | 'listening' | 'speaking'>('idle')
   const [voiceChatError, setVoiceChatError] = useState('')
   const [visionSource, setVisionSource] = useState<VisionSource | null>(null)
   const [screenPreviewImage, setScreenPreviewImage] = useState<string | null>(null)
@@ -197,6 +195,7 @@ export default function ChatPanel() {
   const nextPlaybackTimeRef = useRef(0)
   const voiceStartingRef = useRef(false)
   const voiceChatStatusRef = useRef(voiceChatStatus)
+  const pendingTypedTranscriptsRef = useRef(new Map<string, number>())
   voiceChatStatusRef.current = voiceChatStatus
   const screenVisionAllowedRef = useRef(screenVisionAllowed)
   screenVisionAllowedRef.current = screenVisionAllowed
@@ -492,7 +491,6 @@ export default function ChatPanel() {
       .catch((error: unknown) => setVoiceChatError(error instanceof Error ? error.message : String(error)))
     const unsubscribeChatHistory = window.jarvis.onChatHistoryRestored(setMessages)
     window.jarvis.chatHistory().then(setMessages)
-    window.jarvis.getTtsInTextChat().then(setTtsEnabled)
 
     // ✅ Load History on start
     window.jarvis.getDownloadHistory?.().then((history: any) => {
@@ -504,15 +502,23 @@ export default function ChatPanel() {
   useEffect(() => {
     const unsubscribe = window.jarvis.onVoiceChatEvent((event) => {
       if (event.type === 'status') {
+        if (!voiceStartingRef.current && voiceChatStatusRef.current === 'idle' && event.status !== 'idle') return
         voiceChatStatusRef.current = event.status
         setVoiceChatStatus(event.status)
-        if (event.status === 'fallback' || event.status === 'idle') {
+        if (event.status === 'idle') {
           stopVisionCapture()
           disableVisionPermissions()
         }
-        if (event.status === 'fallback') stopVoiceMicrophone()
         if (event.status === 'idle') stopVoiceAudio()
       } else if (event.type === 'transcription') {
+        if (event.role === 'user') {
+          const expiresAt = pendingTypedTranscriptsRef.current.get(event.text)
+          if (expiresAt && expiresAt > Date.now()) {
+            pendingTypedTranscriptsRef.current.delete(event.text)
+            return
+          }
+          pendingTypedTranscriptsRef.current.delete(event.text)
+        }
         setMessages((current) => [...current, {
           role: event.role,
           content: event.text,
@@ -645,44 +651,6 @@ export default function ChatPanel() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, loading, activeDownloads, desktopTaskProgress])
 
-  const detectLanguage = (text: string): 'ur' | 'en' => {
-    const urduRegex = /[\u0600-\u06FF]/
-    if (urduRegex.test(text)) return 'ur'
-    const romanUrduWords = ['kya', 'kaise', 'kaisa', 'kaisi', 'haal', 'hai', 'hain', 'mujhe', 'tum', 'aap', 'mera', 'meri', 'tera', 'teri', 'uska', 'uski', 'nahi', 'haan', 'ji', 'bhai', 'yaar', 'acha', 'theek', 'salam', 'khuda', 'hafiz', 'shukriya', 'kro', 'karo', 'batao', 'bata', 'raha', 'rahi', 'kar']
-    const lower = text.toLowerCase()
-    const words = lower.split(/\s+/)
-    const matches = words.filter((w) => romanUrduWords.includes(w)).length
-    if (matches >= 2) return 'ur'
-    return 'en'
-  }
-
-  const speakText = useCallback((text: string) => {
-    if (!text.trim()) return
-    if (!window.speechSynthesis) return
-    setSpeaking(true)
-    window.speechSynthesis.cancel()
-    const lang = detectLanguage(text)
-    const voices = voicesRef.current.length > 0 ? voicesRef.current : window.speechSynthesis.getVoices()
-    let voice: SpeechSynthesisVoice | null = null
-    if (lang === 'ur') {
-      voice = voices.find((v) => v.lang.startsWith('ur'))
-        || voices.find((v) => v.lang.startsWith('hi'))
-        || voices.find((v) => v.lang === 'en-IN')
-        || null
-    }
-    if (!voice) {
-      voice = voices.find((v) => v.lang === 'en-US' || v.lang === 'en-GB' || v.lang.startsWith('en')) || voices[0] || null
-    }
-    const utterance = new SpeechSynthesisUtterance(text)
-    if (voice) { utterance.voice = voice; utterance.lang = voice.lang } 
-    else { utterance.lang = lang === 'ur' ? 'ur-PK' : 'en-US' }
-    utterance.rate = 1.0
-    utterance.pitch = 1.0; utterance.volume = 1.0
-    utterance.onend = () => setSpeaking(false)
-    utterance.onerror = () => setSpeaking(false)
-    window.speechSynthesis.speak(utterance)
-  }, [])
-
   useEffect(() => window.jarvis.onProactiveMessage((message) => {
     setActiveCharacter(message.character)
     setMessages((current) => [...current, {
@@ -691,12 +659,6 @@ export default function ChatPanel() {
       timestamp: nowMillis(),
     }])
   }), [])
-
-  const toggleTts = async () => {
-    const newValue = !ttsEnabled
-    setTtsEnabled(newValue)
-    await window.jarvis.saveTtsInTextChat(newValue)
-  }
 
   const startVoiceChat = async () => {
     if (voiceStartingRef.current) return
@@ -842,20 +804,26 @@ export default function ChatPanel() {
     setLoading(true)
 
     try {
+      pendingTypedTranscriptsRef.current.set(msg, Date.now() + 30_000)
+      if (!voiceContextRef.current || voiceContextRef.current.state === 'closed') {
+        voiceContextRef.current = new AudioContext({ sampleRate: 24_000 })
+      }
+      if (voiceContextRef.current.state === 'suspended') void voiceContextRef.current.resume()
       const reply = snapshot
         ? await window.jarvis.chatSendVision(msg, snapshot.source, snapshot.data)
         : await window.jarvis.chatSend(msg)
       if (snapshot) setChatVisionImage(null)
-      const history = await window.jarvis.chatHistory()
-      const acknowledgment = lastAcknowledgment.current
-      const finalMessage = history[history.length - 1]
-      setMessages(
-        acknowledgment && finalMessage?.role === 'assistant'
-          ? [...history.slice(0, -1), acknowledgment, finalMessage]
-          : history,
-      )
       if (reply.toolsUsed && reply.toolsUsed.length > 0) setLastTools(reply.toolsUsed)
-      if (ttsEnabled && reply.text) speakText(reply.text)
+      if (!reply.live) {
+        const history = await window.jarvis.chatHistory()
+        const acknowledgment = lastAcknowledgment.current
+        const finalMessage = history[history.length - 1]
+        setMessages(
+          acknowledgment && finalMessage?.role === 'assistant'
+            ? [...history.slice(0, -1), acknowledgment, finalMessage]
+            : history,
+        )
+      }
     } catch (e: any) {
       const errMsg: ChatMessage = { role: 'assistant', content: `Error: ${e?.message || String(e)}`, timestamp: nowMillis() }
       setMessages((prev) => [...prev, errMsg])
@@ -939,14 +907,6 @@ export default function ChatPanel() {
             📋 History
           </button>
           
-          <button
-            onClick={toggleTts}
-            className={`chat-button chat-voice-button${ttsEnabled ? ' is-active' : ''}`}
-            title={ttsEnabled ? 'Voice ON' : 'Voice OFF'}
-            aria-pressed={ttsEnabled}
-          >
-            {ttsEnabled ? '🔊 Voice ON' : '🔇 Voice OFF'}
-          </button>
           <button
             onClick={() => { void toggleVoiceChat() }}
             className={`chat-button chat-voice-button${voiceChatStatus !== 'idle' ? ' is-active' : ''}`}
@@ -1168,7 +1128,6 @@ export default function ChatPanel() {
       </form>
 
       {lastTools.length > 0 && <div className="chat-meta">🔧 Tools: {lastTools.join(', ')}</div>}
-      {speaking && <div className="chat-meta is-speaking" aria-live="polite">🔊 Speaking…</div>}
 
       {/* ✅ HISTORY DIALOG (MODAL) */}
       {showHistory && (

@@ -1,5 +1,4 @@
 import { nowMillis, toFirestoreTimestamp, toMillis } from '../../lib/date'
-import axios from 'axios'
 import { geminiJson, geminiText, FAST } from './gemini'
 import { buildSystemPrompt } from './promptBuilder'
 import { getMaxChatRounds, isSimpleLaunchAndTypeTask } from './chatTaskPolicy'
@@ -35,6 +34,11 @@ import { collection, doc, setDoc, getDocs, query, where, writeBatch } from 'fire
 import { db } from './firebase'
 import { notifyDesktopTask } from './pushNotifications'
 import { historyForCurrentRequest } from './conversationContext'
+
+async function textChatDisabled(..._request: unknown[]): Promise<never> {
+  void _request
+  throw new Error('Text generation is disabled. Send this request through the Gemini Live session.')
+}
 
 export interface ChatMessage {
   role: 'user' | 'assistant'
@@ -97,7 +101,7 @@ const DESKTOP_FILE_ACTIONS = new Set([
   'format_external_drive',
 ])
 
-const OPENAI_CHAT_MODEL = 'gpt-4o-mini'
+const OPENAI_CHAT_MODEL = 'disabled'
 
 interface OpenAIChatMessage {
   content: string | null
@@ -253,45 +257,12 @@ function toOpenAIMessages(contents: GeminiContextMessage[]): OpenAIRequestMessag
 }
 
 async function requestOpenAIChat(
-  apiKey: string,
-  messages: OpenAIRequestMessage[],
-  options: { tools?: OpenAIRequestMessage[]; jsonMode?: boolean } = {},
+  _apiKey: string,
+  _messages: OpenAIRequestMessage[],
+  _options: { tools?: OpenAIRequestMessage[]; jsonMode?: boolean } = {},
 ): Promise<OpenAIChatMessage> {
-  const payload: Record<string, unknown> = {
-    model: OPENAI_CHAT_MODEL,
-    messages,
-  }
-  if (options.tools?.length) {
-    payload.tools = options.tools
-    payload.tool_choice = 'auto'
-  }
-  if (options.jsonMode) payload.response_format = { type: 'json_object' }
-
-  try {
-    const response = await axios.post<{
-      choices?: Array<{ message?: OpenAIChatMessage }>
-      usage?: OpenAIChatMessage['usage']
-    }>(
-      'https://api.openai.com/v1/chat/completions',
-      payload,
-      {
-      timeout: 120_000,
-      headers: { Authorization: `Bearer ${apiKey}` },
-      },
-    )
-    const message = response.data?.choices?.[0]?.message
-    if (!message) throw new Error('OpenAI returned an empty chat response.')
-    return { ...message, usage: response.data.usage }
-  } catch (error: unknown) {
-    const apiMessage = axios.isAxiosError(error) && isRecord(error.response?.data)
-      && isRecord(error.response.data.error)
-      ? error.response.data.error.message
-      : null
-    const detail = typeof apiMessage === 'string'
-      ? apiMessage
-      : error instanceof Error ? error.message : String(error)
-    throw new Error(`OpenAI chat request failed: ${detail}`)
-  }
+  void _options
+  throw new Error('OpenAI text chat is disabled. Send this request through Gemini Live.')
 }
 
 async function runOpenAIChat(
@@ -417,6 +388,7 @@ export async function executeToolWithProgress(
   args: Record<string, unknown>,
   userMessage: string,
   onDesktopTaskProgress?: (progress: DesktopTaskProgress) => void | Promise<void>,
+  browserToolExecutor?: (name: string, args: Record<string, unknown>) => Promise<string>,
 ): Promise<string> {
   if (isAgentMouseTool(toolName)) {
     await onDesktopTaskProgress?.({
@@ -430,6 +402,13 @@ export async function executeToolWithProgress(
   }
   if (LEGACY_DESKTOP_AUTOMATION_TOOLS.has(toolName)) {
     throw new Error(`Legacy desktop automation tool '${toolName}' is disabled. Use AgentMouse pointer_* tools.`)
+  }
+
+  if (toolName.startsWith('browser_') || toolName === 'select_dropdown') {
+    if (!browserToolExecutor) {
+      throw new Error(`Browser tool '${toolName}' is unavailable because the browser automation bridge is not connected.`)
+    }
+    return browserToolExecutor(toolName, args)
   }
 
   if (!isDesktopAction(toolName, args)) return executeTool(toolName, args, userMessage)
@@ -788,19 +767,7 @@ class ChatSession {
       const openaiKey = getOpenAIKey()
       let ack = ''
       if (getChatProvider() === 'gemini' && geminiKey) {
-        ack = await geminiText(
-          prompt,
-          FAST,
-          { systemInstruction },
-          10_000,
-          '',
-          '',
-          (model, usage) => recordTaskUsage(taskMetrics, model, {
-            inputTokens: usage?.promptTokenCount,
-            outputTokens: usage?.candidatesTokenCount,
-            totalTokens: usage?.totalTokenCount,
-          }),
-        )
+        ack = await geminiText(prompt, FAST, { systemInstruction }, 10_000, '', '')
       } else if (getChatProvider() === 'openai' && openaiKey) {
         const response = await requestOpenAIChat(openaiKey, [
               { role: 'system', content: systemInstruction },
@@ -913,15 +880,8 @@ class ChatSession {
         replyText = result.text
         toolsUsed.push(...result.toolsUsed)
       } else {
-      const { GoogleGenAI } = await import('@google/genai')
       if (chatProvider !== 'gemini' || !geminiKey) {
         throw new Error('No Gemini API key is configured.')
-      }
-
-      const createGeminiClient = (): InstanceType<typeof GoogleGenAI> => {
-        const activeKey = getGeminiKey()
-        if (!activeKey) throw new Error('No active Gemini API configuration is configured.')
-        return new GoogleGenAI({ apiKey: activeKey })
       }
 
       const models = [...GEMINI_CHAT_FALLBACK_MODELS]
@@ -943,7 +903,7 @@ class ChatSession {
       for (const model of models) {
         try {
           console.log(`[ChatSession] Trying ${model} with ${geminiTools.length} tools`)
-          response = await createGeminiClient().models.generateContent({
+          response = await textChatDisabled({
             model,
             contents: workingContents,
             config: {
@@ -966,7 +926,7 @@ class ChatSession {
             console.log(`[ChatSession] ⏳ 503 high demand — 3s wait, retry...`)
             await new Promise((r) => setTimeout(r, 3000))
             try {
-              response = await createGeminiClient().models.generateContent({
+              response = await textChatDisabled({
                 model,
                 contents: workingContents,
                 config: {
@@ -1064,7 +1024,7 @@ class ChatSession {
         let followUpSuccess = false
         for (let attempt = 0; attempt < 3; attempt++) {
           try {
-            response = await createGeminiClient().models.generateContent({
+            response = await textChatDisabled({
               model: models[0],
               contents: workingContents,
               config: {
@@ -1204,14 +1164,7 @@ class ChatSession {
         }
         onChunk('', true)
       } else {
-      const { GoogleGenAI } = await import('@google/genai')
       if (chatProvider !== 'gemini' || !geminiKey) throw new Error('No active Gemini or OpenAI API key is configured.')
-
-      const createGeminiClient = (): InstanceType<typeof GoogleGenAI> => {
-        const activeKey = getGeminiKey()
-        if (!activeKey) throw new Error('No active Gemini API configuration is configured.')
-        return new GoogleGenAI({ apiKey: activeKey })
-      }
 
       const models = [...GEMINI_CHAT_FALLBACK_MODELS]
 
@@ -1231,7 +1184,7 @@ class ChatSession {
       for (const m of models) {
         try {
           console.log(`[ChatSession-Stream] Trying ${m}`)
-          response = await createGeminiClient().models.generateContent({
+          response = await textChatDisabled({
             model: m,
             contents: workingContents,
             config: {
@@ -1328,7 +1281,7 @@ class ChatSession {
         workingContents.push({ role: 'user', parts: functionResponses })
 
         try {
-          response = await createGeminiClient().models.generateContent({
+          response = await textChatDisabled({
             model,
             contents: workingContents,
             config: {
@@ -1445,20 +1398,15 @@ class ChatSession {
         extractedJson = JSON.parse(response.content || '{}') as unknown
       } else {
         extractedJson = await geminiJson(
-            memoryPrompt,
-            FAST,
-            {
-              systemInstruction: 'Tum ek aisa AI ho jo sirf valid JSON return karta hai. Koi markdown ya text nahi.',
-            },
-            10_000,
-            '',
-            null,
-            (model, usage) => recordTaskUsage(taskMetrics, model, {
-              inputTokens: usage?.promptTokenCount,
-              outputTokens: usage?.candidatesTokenCount,
-              totalTokens: usage?.totalTokenCount,
-            }),
-          )
+          memoryPrompt,
+          FAST,
+          {
+            systemInstruction: 'Tum ek aisa AI ho jo sirf valid JSON return karta hai. Koi markdown ya text nahi.',
+          },
+          10_000,
+          '',
+          null,
+        )
       }
 
       if (!isRecord(extractedJson)) return false

@@ -77,6 +77,9 @@ export default function AudioTestPanel() {
   const pendingAudioBlobsRef = useRef<Blob[]>([])
   const queuedAudioBlobsRef = useRef<WeakSet<Blob>>(new WeakSet())
   const sendToGeminiRef = useRef<(blob: Blob) => void>(() => {})
+  const liveAudioContextRef = useRef<AudioContext | null>(null)
+  const livePlaybackTimeRef = useRef(0)
+  const liveAudioSourcesRef = useRef(new Set<AudioBufferSourceNode>())
   const speakTextRef = useRef<(text: string, onDone?: () => void) => void>(() => {})
   const processSpeakQueueRef = useRef<() => void>(() => {})
   const flushStreamSpeechRef = useRef<(force: boolean) => void>(() => {})
@@ -120,6 +123,47 @@ export default function AudioTestPanel() {
       if (profile) { setVoiceProfile(profile); voiceProfileRef.current = profile }
     })
   }, [])
+
+  useEffect(() => window.jarvis.onVoiceChatEvent((event) => {
+    if (event.type === 'transcription') {
+      if (event.role === 'user') setUserText(event.text)
+      else {
+        setReplyText(event.text)
+        setStreamingReply('')
+      }
+    } else if (event.type === 'audio') {
+      try {
+        let context = liveAudioContextRef.current
+        if (!context || context.state === 'closed') {
+          context = new AudioContext({ sampleRate: event.sampleRate })
+          liveAudioContextRef.current = context
+        }
+        if (context.state === 'suspended') void context.resume()
+        const binary = window.atob(event.data)
+        const count = Math.floor(binary.length / 2)
+        const buffer = context.createBuffer(1, count, event.sampleRate)
+        const samples = buffer.getChannelData(0)
+        for (let index = 0; index < count; index++) {
+          const sample = binary.charCodeAt(index * 2) | (binary.charCodeAt(index * 2 + 1) << 8)
+          samples[index] = (sample & 0x8000) ? (sample - 0x10000) / 0x8000 : sample / 0x7fff
+        }
+        const source = context.createBufferSource()
+        source.buffer = buffer
+        source.connect(context.destination)
+        const startAt = Math.max(context.currentTime, livePlaybackTimeRef.current)
+        livePlaybackTimeRef.current = startAt + buffer.duration
+        liveAudioSourcesRef.current.add(source)
+        source.onended = () => liveAudioSourcesRef.current.delete(source)
+        source.start(startAt)
+      } catch (audioError) {
+        setError(`Live audio playback failed: ${audioError instanceof Error ? audioError.message : String(audioError)}`)
+      }
+    } else if (event.type === 'status') {
+      setSpeaking(event.status === 'speaking')
+    } else if (event.type === 'error') {
+      setError(event.message)
+    }
+  }), [])
 
   // ✅ Model pre-load
   useEffect(() => {
@@ -228,11 +272,6 @@ export default function AudioTestPanel() {
   }, [permissionGranted])
 
   // ── Helper: Command verb check ─────────────────────────────────────────
-  const isValidUtterance = (text: string): boolean => {
-    const t = text.trim()
-    return t.length >= 2 && /[A-Za-z\u0600-\u06FF]/.test(t)
-  }
-
   // ── ACKNOWLEDGMENT LISTENER ────────────────────────────────────────────
   useEffect(() => {
     if (!window.jarvis.onChatAcknowledgment) return
@@ -528,31 +567,18 @@ export default function AudioTestPanel() {
         }
       }
 
-      // Audio → Text
-      const base64 = await blobToWavBase64(audioBlob)
-      const res = await window.jarvis.audioToTextStream(base64, 'audio/wav')
-      if (!res.ok) { setError(res.error || 'Audio->Text failed'); setVadStatus('listening'); return }
-      const userMessage = (res.reply || '').trim()
-      setUserText(userMessage)
-      if (!userMessage) { setError('No speech detected'); setVadStatus('listening'); return }
-
-      // Command verb check
-      if (!isValidUtterance(userMessage)) {
-        console.log(`[AudioTest] ⏭️ Ignoring empty or non-speech transcription: "${userMessage}"`)
-        setVadStatus('listening')
-        return
+      const liveSession = await window.jarvis.chatSendVoice()
+      if (!liveSession.ok) throw new Error(liveSession.error || 'Could not connect to Gemini Live.')
+      const pcmAudio = await blobToPcm(audioBlob)
+      for (let offset = 0; offset < pcmAudio.length; offset += 1024) {
+        const chunk = pcmAudio.slice(offset, Math.min(offset + 1024, pcmAudio.length))
+        window.jarvis.sendVoiceAudio(chunk.buffer)
       }
-
-      // ✅ Execute with STREAMING
-      console.log(`[AudioTest] ✅ Command: "${userMessage}"`)
+      window.jarvis.sendVoiceAudio(new ArrayBuffer(1024 * 2))
+      console.log('[AudioTest] Audio sent to Gemini Live.')
       setStreamingReply('')
       streamingReplyRef.current = ''
       streamBufferRef.current = ''
-
-      const chatReply = await window.jarvis.chatSendStream(userMessage)
-      setReplyText(chatReply.text || '')
-      if (chatReply.toolsUsed) setToolsUsed(chatReply.toolsUsed)
-
       setVadStatus('listening')
     } catch (e: any) {
       setError(`Send failed: ${e.message}`)
@@ -569,7 +595,7 @@ export default function AudioTestPanel() {
 
   sendToGeminiRef.current = (blob) => { void sendToGemini(blob) }
 
-  const blobToWavBase64 = async (blob: Blob): Promise<string> => {
+  const blobToPcm = async (blob: Blob): Promise<Int16Array> => {
     const arrayBuffer = await blob.arrayBuffer()
     const audioCtx = new AudioContext({ sampleRate: 16000 })
     const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer)
@@ -579,19 +605,8 @@ export default function AudioTestPanel() {
     for (let i = 0; i < ch0.length; i++) mono[i] = (ch0[i] + ch1[i]) / 2
     const int16 = new Int16Array(mono.length)
     for (let i = 0; i < mono.length; i++) { const s = Math.max(-1, Math.min(1, mono[i])); int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff }
-    const wavBuffer = new ArrayBuffer(44 + int16.length * 2)
-    const view = new DataView(wavBuffer)
-    const writeStr = (o: number, s: string) => { for (let i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i)) }
-    writeStr(0, 'RIFF'); view.setUint32(4, 36 + int16.length * 2, true); writeStr(8, 'WAVE'); writeStr(12, 'fmt ')
-    view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true)
-    view.setUint32(24, 16000, true); view.setUint32(28, 16000 * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true)
-    writeStr(36, 'data'); view.setUint32(40, int16.length * 2, true)
-    for (let i = 0; i < int16.length; i++) view.setInt16(44 + i * 2, int16[i], true)
-    const bytes = new Uint8Array(wavBuffer)
-    let binary = ''
-    const CHUNK = 0x8000
-    for (let i = 0; i < bytes.length; i += CHUNK) binary += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + CHUNK)) as any)
-    return btoa(binary)
+    await audioCtx.close()
+    return int16
   }
 
   // ── Cleanup ────────────────────────────────────────────────────────────
